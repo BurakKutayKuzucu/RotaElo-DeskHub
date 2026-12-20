@@ -1,0 +1,19 @@
+# Arduino & Build Artifacts
+*.bin
+*.elf
+*.map
+build/
+.vscode/
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+
+# Optional local personal sprite header, draft renders & internal scratch notes (kept local-only)
+firmware/digital_id_card/gengar_gif.h
+ANTIGRAVITY_DIGITAL_ID_CONTEXT.md
+GEMINI_HANDOFF.md
+hardware/case/renders/
+hardware/case/renders_v2/
