@@ -13,9 +13,9 @@
 
 ---
 
-## Live Display UI Showcase (4 Pages + 2-Min Idle Screensaver)
+## Live Display UI Showcase (5 Pages + 2-Min Idle Screensaver)
 
-![RotaElo-DeskHub 5-Panel TFT UI Showcase](docs/images/ui_pages_showcase.png)
+![RotaElo-DeskHub 6-Panel TFT UI Showcase](docs/images/ui_pages_showcase.png)
 
 ## Parametric OpenSCAD Enclosure (`v2.1` — 3D Printed on Bambu Lab P2S)
 
@@ -53,10 +53,10 @@ Built with a strict **Phase 1: 100% Zero-Soldering** constraint (`8× F-F Dupont
 
 ---
 
-### All 4 Interactive Pages, Focus Screensaver & Captive Web Panel
+### All 5 Interactive Pages, Live Album Cover Art, Focus Screensaver & Captive Web Panel
 
 Navigation requires **zero external buttons** — everything runs through the ESP-32S's onboard **`BOOT` (`GPIO 0`)** switch actuated by a compliant flex lever printed directly into the rear lid:
-* **Short Press:** Wake from screensaver, or cycle pages `1 → 2 → 3 → 4 → 1`.
+* **Short Press:** Wake from screensaver, or cycle pages `1 → 2 → 3 → 4 → 5 → 1`.
 * **3-Second Hold:** Pause TLS/MQTT to free heap RAM and launch the **Wi-Fi SoftAP Configuration Web Panel (`http://192.168.4.1`)**.
 
 | Mode | Purpose & Live Capabilities |
@@ -65,7 +65,8 @@ Navigation requires **zero external buttons** — everything runs through the ES
 | **Page 2 · Dynamic QR Code** | On-chip QR matrix generated dynamically at runtime using ESP-IDF's native `esp_qrcode_generate()` (zero external QR libraries), auto-scaled to fit `128×160` with quiet-zone framing for instant smartphone scanning to GitHub / portfolio. |
 | **Page 3 · Live RotaElo Telemetry** | Streams live **FACEIT Level (1–10)** + **ELO**, online/offline pill (`• LIVE` / `• OFF`), active **Pomodoro countdown** (`ODAK` / `MOLA` / `DURDU` / `BOSTA` + progress bar with autonomous offline countdown fallback if USB unplugs), and **today-only special tasks** (up to 3 items, strictly excluding routine daily habits). Uses flicker-free partial region redraws and diff-gated NVS caching. |
 | **Page 4 · Bambu Lab P2S Live Print** | Connects directly over local Wi-Fi (STA) to the printer's **TLS MQTT broker (`port 8883`)** using `bblp` + LAN Access Code (works without forcing LAN-Only Mode!). Displays print status (`YAZDIRILIYOR`, `DURAKLATILDI`, `HAZIRLANIYOR`, `TAMAMLANDI`, `BASKIDA DEGIL`), subtask filename, percentage + bar, remaining time (`Xh Ym`), and live **Nozzle** & **Bed** actual/target temperatures. Also accepts fallback USB Serial JSON (`"type":"bambu"`). |
-| **2-Min Fullscreen Idle Screensaver** | **Focus-First Priority Engine:** Whenever Pomodoro is **active** (`running`/`paused` with `remaining_sec > 0`), the screensaver stays suppressed — and starting a Pomodoro from PC or iPhone immediately interrupts the screensaver and switches to Page 3. After **120 seconds** of inactivity with no active Pomodoro, the display transitions into a smooth `~5.5 FPS` fullscreen `128×160` screensaver: 4 built-in procedural modes (`EE Waveform`, `Pixel Cat`, `Coffee Steam`, `Minimal Radar`) plus optional drop-in **128×160 indexed RGB565 PROGMEM sprite headers** streamed scanline-by-scanline via `tft.writePixels()` (zero full-frame RAM buffer). |
+| **Page 5 · Apple Music / Spotify Now Playing** | Live mini-player powered by Windows native WinRT GSMTC (`shcore.dll` zero-NuGet thumbnail stream). Displays the real **`72×72` 16-bit RGB565 album cover** inside a **dynamic dominant-color accent frame**, smooth horizontal marquee scrolling for long track titles, artist name, progress scrubber with live `MM:SS` timestamps, and an animated 4-bar equalizer. Auto-opens when playback starts (unless Pomodoro or an active 3D print is being monitored) and pauses the 2-min screensaver while music plays. |
+| **2-Min Fullscreen Idle Screensaver** | **Focus-First Priority Engine:** Whenever Pomodoro is **active** (`running`/`paused` with `remaining_sec > 0`), the screensaver stays suppressed — and starting a Pomodoro from PC or iPhone immediately interrupts the screensaver and switches to Page 3. After **120 seconds** of inactivity with no active Pomodoro (or paused music), the display transitions into a smooth `~5.5 FPS` fullscreen `128×160` screensaver: 4 built-in procedural modes (`EE Waveform`, `Pixel Cat`, `Coffee Steam`, `Minimal Radar`) plus optional drop-in **128×160 indexed RGB565 PROGMEM sprite headers** streamed scanline-by-scanline via `tft.writePixels()` (zero full-frame RAM buffer). |
 | **Captive Wi-Fi AP Web Panel** | Zero hardcoded credentials in firmware. Holding `BOOT` for 3 seconds starts SoftAP (`192.168.4.1`) with a responsive dark-mode web UI to update Identity, QR URL, RotaElo defaults, Idle Screensaver mode, Home Wi-Fi STA credentials, and Bambu P2S IP/Serial/Access Code. Password fields stay masked and preserve existing NVS values when left blank. |
 
 ![Captive Wi-Fi AP Web Panel Showcase](docs/images/ap_web_panel.png)
@@ -91,6 +92,7 @@ This hardware hub is the physical endpoint of the [**RotaElo**](https://github.c
 * **RF Power Integrity & Brownout Elimination:** Initial field tests revealed sporadic ESP-32S brownout resets and stalled HTTP POST responses during SoftAP mode caused by `19.5 dBm` Wi-Fi TX current spikes (~350–400 mA) sagging USB 5V rail voltage. Resolved cleanly by capping RF TX output to `WiFi.setTxPower(WIFI_POWER_11dBm)` in both AP and STA modes, tearing down TLS/MQTT prior to SoftAP startup, and enforcing `Connection: close` with graceful teardown delay.
 * **Zero-Heap-Overflow Bare-Metal TLS MQTT 3.1.1 Client (`~100 B RAM`):** Bambu Lab P2S status payloads (`device/<SERIAL>/report`) routinely span **10–25 KB** of nested JSON. Deserializing full payloads via `ArduinoJson` alongside an active mbedTLS context risks heap fragmentation and OOM crashes on ESP32. Instead, the firmware implements a custom **MQTT 3.1.1 packet state machine** feeding a **byte-by-byte finite-state JSON key extractor (`BambuStreamParser`)** directly from `WiFiClientSecure`, extracting 8 target telemetry keys in **~100 bytes of fixed static RAM**.
 * **UART FIFO & UTF-8 Reliability:** ESP32's default `HardwareSerial` RX ring buffer is only `256 bytes`, causing silent drops when `115200` baud bursts arrive during SPI screen draws or TLS handshakes. Calling `Serial.setRxBufferSize(2048)` before `Serial.begin(115200)` eliminates frame loss; a custom 2/3/4-byte UTF-8 → ASCII transcoder maps Turkish glyphs (`ğ, ş, ı, İ, ö, ü, ç`) and typographic ellipsis (`…` `E2 80 A6`) safely for Adafruit GFX's 5×7 font without corrupting neighboring bytes.
+* **Real-Time `72×72` RGB565 Album Art Streaming over 115200 Baud UART (`~10 KB` Static BSS):** On track changes, RotaElo reads the Windows GSMTC `IRandomAccessStreamReference` thumbnail via `shcore.dll!CreateStreamOverRandomAccessStream` (zero NuGet), center-crops & scales to `72×72` RGB565 (`10,368 bytes`), extracts a dominant cover accent color, and streams 18 compact Base64 JSON strips (`4 rows` = `576 B` raw per frame, paced at `78 ms`) into a static `uint16_t albumArtBuf[72*72]` buffer on the ESP-32S — painting progressively in `~1.4s` with zero `malloc` and instant `< 12 ms` redraws on page switches.
 * **Flash Wear Protection:** `Preferences` (NVS) commits occur strictly on value deltas (`saveQuestCache()`), protecting SPI Flash write endurance during continuous `1–2 Hz` USB telemetry streams.
 
 ---
@@ -138,7 +140,10 @@ RotaElo-DeskHub/
 The firmware listens non-blocking on UART0 (`2048 B` RX buffer, `1280 B` line buffer) and supports all 4 wire envelopes:
 
 ```json
-{"type":"sync","pomodoro":{"state":"running","remaining_sec":1938,"label":"45/15"},"idle_gif":{"id":"waveform"},"faceit":{"elo":1950,"level":9},"tasks":[{"title":"Lab Raporu 23:59","done":false}],"media":{"playing":false,"title":"","artist":"","pos_sec":0,"dur_sec":0}}
+{"type":"sync","pomodoro":{"state":"running","remaining_sec":1938,"label":"45/15"},"idle_gif":{"id":"waveform"},"faceit":{"elo":1950,"level":9},"tasks":[{"title":"Lab Raporu 23:59","done":false}],"media":{"playing":true,"title":"Midnight Signal","artist":"Synth Lab","pos_sec":81,"dur_sec":225,"src":"apple","art_id":101,"accent":35933}}
+```
+```json
+{"type":"art","id":101,"y":0,"h":4,"d":"<768-char Base64 of 4x72 RGB565 pixels>"}
 ```
 ```json
 {"type":"bambu","state":"RUNNING","pct":68,"rem":42,"noz":220,"nozT":220,"bed":60,"bedT":60,"file":"kimlik_kasa_v2"}
@@ -183,10 +188,10 @@ Başlangıçta basit bir ESP-32S dijital kimlik kartı fikri olarak doğan bu pr
 
 ---
 
-### 4 Etkileşimli Sayfa, 2 Dakikalık Bekleme Ekranı & Wi-Fi Yönetim Paneli
+### 5 Etkileşimli Sayfa, Canlı Albüm Kapağı, 2 Dk Bekleme Ekranı & Wi-Fi Yönetim Paneli
 
 Ekstra hiçbir buton takılmadan, yalnızca arka kapağa entegre esnek yay koluyla basılan ESP-32S dahili **`BOOT` (`GPIO 0`)** tuşu tüm sistemi yönetir:
-* **Kısa Basış:** Bekleme GIF'inden uyanır veya sayfalar arası geçer (`1 → 2 → 3 → 4 → 1`).
+* **Kısa Basış:** Bekleme GIF'inden uyanır veya sayfalar arası geçer (`1 → 2 → 3 → 4 → 5 → 1`).
 * **3 Saniye Uzun Basış:** RAM rahatlaması için MQTT/STA bağlantısını geçici durdurur ve **Wi-Fi AP Yönetim Panelini (`http://192.168.4.1`)** açar.
 
 | Ekran | Görevi ve Teknik Detayları |
@@ -195,6 +200,7 @@ Ekstra hiçbir buton takılmadan, yalnızca arka kapağa entegre esnek yay koluy
 | **Sayfa 2 · Dinamik QR Kod** | Harici kütüphane olmadan ESP-IDF dahili `esp_qrcode_generate()` API'si ile NVS'deki URL'den çalışma anında üretilir, `128×160` ekrana tam hizalı ve kolay taranabilir beyaz çerçeve içinde çizilir. |
 | **Sayfa 3 · Canlı RotaElo & Pomodoro** | USB UART üzerinden **FACEIT Level (1–10)** + **ELO**, canlı bağlantı rozeti (`• LIVE` / `• OFF`), canlı **Pomodoro geri sayımı** (`ODAK` / `MOLA` / `DURDU` / `BOSTA` + ilerleme barı; USB kopsa bile yerel geri sayım fallback'li) ve **yalnızca o güne özel görevler** (en fazla 3 satır, rutin alışkanlıklar hariç). Titremesiz kısmi alan güncellemesi ve NVS önbellek kullanır. |
 | **Sayfa 4 · Bambu Lab P2S Canlı Baskı** | Yerel Wi-Fi (STA) üzerinden yazıcının **TLS MQTT (`port 8883`)** akışına (`bblp` + LAN Access Code, LAN-Only Mode zorunluluğu olmadan) bağlanır. Baskı durumu (`YAZDIRILIYOR`, `DURAKLATILDI`, `HAZIRLANIYOR`, `TAMAMLANDI`, `BASKIDA DEGIL`), dosya adı, büyük yüzde + ilerleme barı, kalan süre (`Xs Ydk`), canlı **Nozzle** ve **Tabla** sıcaklıklarını gösterir. Yedek olarak USB Serial (`"type":"bambu"`) paketlerini de kabul eder. |
+| **Sayfa 5 · Apple Music / Spotify Now Playing** | Windows yerel WinRT GSMTC (`shcore.dll` sıfır-NuGet thumbnail akışı) ile gerçek **`72×72` 16-bit RGB565 albüm kapağını** dinamik kapak rengi çerçevesiyle gösterir. Uzun şarkı adları yatay akıcı kayar; altında sanatçı adı, topuzlu ilerleme barı, canlı `MM:SS` süreler ve 4 çubuklu ekolayzer yer alır. Şarkı başlayınca otomatik açılır ve çalarken 2 dk bekleme ekranını erteler. |
 | **2 Dk Tam Ekran Bekleme GIF'i** | **Odak Öncelikli Motor:** Pomodoro aktifken (`running`/`paused`, `remaining_sec > 0`) bekleme ekranı açılmaz; bekleme modundayken PC veya iPhone'dan Pomodoro başlatılırsa anında durup Sayfa 3'e geçer. Pomodoro yokken **2 dakika (120 sn)** etkileşim olmayınca `~5.5 FPS` akıcı tam ekran bekleme moduna girer: 4 yerleşik prosedürel animasyon (`EE Dalga`, `Piksel Kedi`, `Kahve Buharı`, `Minimal Radar`) + opsiyonel `128×160` paletli RGB565 PROGMEM sprite başlığı desteği (`tft.writePixels()` satır tamponlu, sıfır tam-kare RAM maliyeti). |
 | **Wi-Fi AP Web Paneli (`192.168.4.1`)** | Kodun içinde **hiçbir Wi-Fi şifresi veya yazıcı kodu hardcode edilmez**. 3 sn `BOOT` basışıyla açılan koyu temalı yerel web arayüzünden Kimlik, QR linki, RotaElo önbelleği, Bekleme GIF seçimi, Ev Wi-Fi ve Bambu P2S bilgileri NVS'e kaydedilir; şifre alanları boş bırakılırsa mevcut kayıt korunur. |
 
@@ -217,6 +223,7 @@ Bu donanım, [**RotaElo**](https://github.com/BurakKutayKuzucu/RotaElo) yazılı
 * **RF Güç Bütünlüğü & Brownout Giderimi:** SoftAP modunda ESP-32S'in `19.5 dBm` varsayılan Wi-Fi çıkış gücünde (~350–400 mA pik akım) USB hattında gerilim düşümüne ve reset/donmaya yol açtığı gerçek testte tespit edildi; hem AP hem STA modunda `WiFi.setTxPower(WIFI_POWER_11dBm)` ayarı ve AP öncesi TLS/MQTT kapatma ile sorun kökten çözüldü.
 * **Sıfır Heap Taşmalı Akışkan TLS MQTT 3.1.1 (`~100 Byte RAM`):** Bambu Lab P2S'in 10–25 KB'lık devasa `report` JSON paketlerini RAM'e kopyalamak yerine, `WiFiClientSecure` soketinden byte-byte okuyan özel bir **MQTT 3.1.1 durum makinesi + sonlu durum JSON anahtar ayıklayıcısı (`BambuStreamParser`)** yazıldı — yalnızca 8 hedef alanı **~100 byte sabit RAM** ile ayıklar.
 * **UART RX Tamponu & Türkçe UTF-8 Motoru:** ESP32'nin varsayılan 256 byte UART0 RX FIFO'sunun 1 KB'lık RotaElo paketlerinde veri düşürmesini önlemek için `Serial.setRxBufferSize(2048)` yapılandırıldı; Adafruit GFX 5×7 fontunda bozulma olmaması için 2/3/4-byte UTF-8 karakterleri (`ğ, ş, ı, İ, ö, ü, ç` ve `…` kesme işareti) temiz ASCII'ye çeviren yardımcı fonksiyon yazıldı.
+* **115200 Baud UART Üzerinden Canlı `72×72` RGB565 Albüm Kapağı Akışı (`~10 KB` Statik RAM):** Şarkı değiştiğinde RotaElo, `shcore.dll!CreateStreamOverRandomAccessStream` (sıfır NuGet) ile GSMTC kapağını okuyup `72×72` RGB565'e (`10,368 byte`) küçültür, baskın vurgu rengini çıkarır ve 18 küçük Base64 JSON şeridiyle (`4 satır` / `~78 ms` aralıklı) ESP-32S'teki sabit `albumArtBuf` tamponuna akıtır; ekran kapağı `~1.4 sn`'de canlı boyar ve sayfa geçişlerinde `< 12 ms`'de anında yeniden çizer.
 * **Flash Ömrü Koruması:** NVS (`Preferences`) yazımları yalnızca veri gerçekten değiştiğinde tetiklenir (`saveQuestCache()`).
 
 ---

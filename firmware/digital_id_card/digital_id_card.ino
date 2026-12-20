@@ -18,7 +18,7 @@
  *   BLK  = 3V3 veya GPIO 21 (D21 otomatik HIGH cekilir)
  *
  * Kontroller (Dahili BOOT Tusu — GPIO 0):
- *   - Kisa bas  : Sayfa degistir (1: Kimlik -> 2: QR -> 3: RotaElo -> 4: Bambu P2S)
+ *   - Kisa bas  : Sayfa degistir (1: Kimlik -> 2: QR -> 3: RotaElo -> 4: Bambu P2S -> 5: Apple Music)
  *   - 3 sn bas  : Wi-Fi AP Yonetim Panelini ac/kapat
  *                 (SSID: DigitalID-Burak | Sifre: 12345678 | http://192.168.4.1)
  * ============================================================================
@@ -80,11 +80,20 @@ static const uint16_t COL_ONLINE   = 0x252B; // #23A55A (durum / Bambu yesili)
 static const uint16_t COL_WARN     = 0xFD20; // #FFA500 (duraklatma / uyari)
 static const uint16_t COL_FACEIT   = 0xFAA0; // #FF5500 (FACEIT turuncusu)
 static const uint16_t COL_DANGER   = 0xE208; // #E04040 (hata / sicaklik uyari)
+static const uint16_t COL_MUSIC    = 0xF927; // #FA243C (Apple Music vurgu rengi)
+static const uint16_t COL_SPOTIFY  = 0x1DC9; // #1DB954 (Spotify yesili)
+
+// Canli 72x72 RGB565 album kapagi statik tamponu (~10 KB BSS, sifir heap parcalanmasi)
+static const uint16_t ART_SIZE = 72;
+static uint16_t albumArtBuf[ART_SIZE * ART_SIZE];
+static int      albumArtId     = 0;
+static bool     albumArtReady  = false;
+static uint8_t  albumArtRowsRx = 0;
 
 // ============================================================================
 // 3. VERI YAPILARI VE GLOBAL DURUM
 // ============================================================================
-static const int TOTAL_PAGES = 4;
+static const int TOTAL_PAGES = 5;
 static const int MAX_SPECIAL_TASKS = 3;
 
 struct CardConfig {
@@ -144,9 +153,30 @@ struct BambuLiveState {
   bool          dirty;
 };
 
+struct MediaLiveState {
+  bool          playing;
+  bool          hasTrack;
+  String        source;       // "apple" | "spotify"
+  String        title;
+  String        artist;
+  int           posSec;
+  int           durSec;
+  int           artId;
+  uint16_t      accentColor;  // Dinamik kapak vurgu rengi (0 ise varsayilan)
+  unsigned long lastRxMs;
+  unsigned long lastTickMs;
+  uint8_t       eqFrame;
+  unsigned long lastEqMs;
+  int           scrollOffset;
+  unsigned long lastScrollMs;
+  bool          dirtyTrack;
+  bool          dirtyTime;
+};
+
 CardConfig     cfg;
 QuestLiveState questState;
 BambuLiveState bambuState;
+MediaLiveState mediaState;
 
 Preferences      prefs;
 WebServer        server(80);
@@ -496,6 +526,50 @@ static bool jsonGetInt(const char* json, const char* key, int& out) {
   if (!((*v >= '0' && *v <= '9') || *v == '-')) return false;
   out = (int)roundf(strtof(v, nullptr));
   return true;
+}
+
+static bool jsonGetBool(const char* json, const char* key, bool& out) {
+  const char* v = findJsonKeyValue(json, key);
+  if (!v) return false;
+  if (strncmp(v, "true", 4) == 0 || *v == '1') { out = true; return true; }
+  if (strncmp(v, "false", 5) == 0 || *v == '0') { out = false; return true; }
+  return false;
+}
+
+// Hafif Base64 cozucu (canli 72x72 album kapagi seritleri icin, sifir dinamik bellek)
+static int b64Val(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static size_t decodeBase64ToBytes(const char* src, uint8_t* dst, size_t maxDst) {
+  size_t outLen = 0;
+  int vals[4];
+  int vCnt = 0;
+  while (*src && *src != '"' && outLen < maxDst) {
+    char c = *src++;
+    if (c == '=') break;
+    int v = b64Val(c);
+    if (v < 0) continue;
+    vals[vCnt++] = v;
+    if (vCnt == 4) {
+      if (outLen < maxDst) dst[outLen++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+      if (outLen < maxDst) dst[outLen++] = (uint8_t)(((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+      if (outLen < maxDst) dst[outLen++] = (uint8_t)(((vals[2] & 0x03) << 6) | vals[3]);
+      vCnt = 0;
+    }
+  }
+  if (vCnt >= 2 && outLen < maxDst) {
+    dst[outLen++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+    if (vCnt >= 3 && outLen < maxDst) {
+      dst[outLen++] = (uint8_t)(((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+    }
+  }
+  return outLen;
 }
 
 static bool jsonGetSubObject(const char* json, const char* key, char* buf, size_t bufSize) {
@@ -1271,8 +1345,99 @@ void handleSerialJsonLine(const char* line) {
       }
     }
 
+    // 5) Canli Apple Music / Spotify (GSMTC yerel USB akisi):
+    //    {"playing":true,"title":"...","artist":"...","pos_sec":42,"dur_sec":210,"src":"apple","art_id":101,"accent":35933}
+    char mediaBuf[320];
+    if (jsonGetSubObject(line, "media", mediaBuf, sizeof(mediaBuf))) {
+      bool mPlay = false;
+      String mTitle = "", mArtist = "", mSrc = "apple";
+      int mPos = 0, mDur = 0, mArtId = 0, mAccent = 0;
+      bool hadPlay = jsonGetBool(mediaBuf, "playing", mPlay);
+      jsonGetString(mediaBuf, "title", mTitle, 64);
+      jsonGetString(mediaBuf, "artist", mArtist, 48);
+      jsonGetString(mediaBuf, "src", mSrc, 12);
+      jsonGetInt(mediaBuf, "pos_sec", mPos);
+      jsonGetInt(mediaBuf, "dur_sec", mDur);
+      jsonGetInt(mediaBuf, "art_id", mArtId);
+      jsonGetInt(mediaBuf, "accent", mAccent);
+      if (mPos < 0) mPos = 0;
+      if (mDur < 0) mDur = 0;
+      if (mArtId < 0) mArtId = 0;
+      mTitle.trim();
+      mArtist.trim();
+      mSrc.toLowerCase();
+      if (mSrc != "spotify") mSrc = "apple";
+      bool mHas = (mTitle.length() > 0 || mArtist.length() > 0);
+      bool prevPlaying = mediaState.playing;
+      uint16_t accCol = (mAccent > 0 && mAccent <= 0xFFFF) ? (uint16_t)mAccent : 0;
+
+      if (hadPlay && mediaState.playing != mPlay)       { mediaState.playing = mPlay; mediaState.dirtyTrack = true; }
+      if (mediaState.hasTrack != mHas)                  { mediaState.hasTrack = mHas; mediaState.dirtyTrack = true; }
+      if (mediaState.source != mSrc)                    { mediaState.source = mSrc; mediaState.dirtyTrack = true; }
+      if (mediaState.accentColor != accCol)             { mediaState.accentColor = accCol; mediaState.dirtyTrack = true; }
+      if (mediaState.title != mTitle)                   { mediaState.title = mTitle; mediaState.scrollOffset = 0; mediaState.dirtyTrack = true; }
+      if (mediaState.artist != mArtist)                 { mediaState.artist = mArtist; mediaState.dirtyTrack = true; }
+      if (mediaState.artId != mArtId) {
+        mediaState.artId = mArtId;
+        if (mArtId != albumArtId) {
+          albumArtReady = false;
+          albumArtRowsRx = 0;
+        }
+        mediaState.dirtyTrack = true;
+      }
+      if (mediaState.posSec != mPos || mediaState.durSec != mDur) {
+        mediaState.posSec = mPos;
+        mediaState.durSec = mDur;
+        mediaState.dirtyTime = true;
+      }
+      mediaState.lastRxMs = millis();
+      mediaState.lastTickMs = millis();
+
+      // Sarki yeni basladiginda (durdu -> caliyor) ve Pomodoro/aktif 3D baski izlenmiyorsa Sayfa 5'e gec
+      bool watchingActivePrint = (currentPage == 3 && bambuState.gcodeState == "RUNNING");
+      if (!prevPlaying && mediaState.playing && mediaState.hasTrack && !isPomodoroActive() && !watchingActivePrint && !apMode) {
+        lastActivityMs = millis();
+        if (screensaverActive || currentPage != 4) {
+          screensaverActive = false;
+          currentPage = 4;
+          renderCurrentPage();
+        }
+      }
+    }
+
     if (cacheChanged) saveQuestCache();
     Serial.println("{\"ok\":true,\"rx\":\"rotaelo\"}");
+
+  } else if (type == "art") {
+    // Canli 72x72 RGB565 album kapagi seridi: {"type":"art","id":101,"y":0,"h":4,"d":"..."}
+    int id = 0, y = 0, h = 0;
+    if (jsonGetInt(line, "id", id) && jsonGetInt(line, "y", y) && jsonGetInt(line, "h", h)) {
+      const char* dPtr = findJsonKeyValue(line, "d");
+      if (id > 0 && dPtr && *dPtr == '"' && y >= 0 && h > 0 && (y + h) <= ART_SIZE) {
+        if (albumArtId != id) {
+          albumArtId = id;
+          albumArtReady = false;
+          albumArtRowsRx = 0;
+          memset(albumArtBuf, 0, sizeof(albumArtBuf));
+        }
+        uint8_t* dst = (uint8_t*)&albumArtBuf[y * ART_SIZE];
+        size_t expected = (size_t)h * ART_SIZE * 2;
+        size_t decoded = decodeBase64ToBytes(dPtr + 1, dst, expected);
+        if (decoded >= expected) {
+          albumArtRowsRx += (uint8_t)h;
+          if (y + h >= ART_SIZE || albumArtRowsRx >= ART_SIZE) {
+            albumArtReady = true;
+          }
+          // Sayfa 5 aciksa gelen 4 satirlik seridi aninda ekrana bas (canli progresif cizim!)
+          if (!apMode && !screensaverActive && currentPage == 4 && mediaState.hasTrack) {
+            tft.startWrite();
+            tft.setAddrWindow(28, 25 + y, ART_SIZE, h);
+            tft.writePixels(&albumArtBuf[y * ART_SIZE], (uint32_t)h * ART_SIZE);
+            tft.endWrite();
+          }
+        }
+      }
+    }
 
   } else if (type == "bambu") {
     // Yedek USB Serial Bambu koprusu
@@ -1911,6 +2076,167 @@ void drawPageBambu(bool fullRedraw) {
   bambuState.dirty = false;
 }
 
+// ---- SAYFA 5: Spotify / Apple Music Tarzi Canli Now Playing (72x72 Album Kapagi) ----
+uint16_t getMusicAccentColor() {
+  if (mediaState.accentColor != 0) return mediaState.accentColor;
+  return (mediaState.source == "spotify") ? COL_SPOTIFY : COL_MUSIC;
+}
+
+void drawMusicTitleLine() {
+  tft.fillRect(4, 101, 120, 11, COL_BG);
+  String cleanTitle = toAscii(mediaState.title);
+  cleanTitle.trim();
+  if (cleanTitle.length() == 0) cleanTitle = "Bilinmeyen Parca";
+
+  if (cleanTitle.length() <= 19) {
+    drawCenteredText(cleanTitle, 103, 1, COL_TEXT, 19);
+  } else {
+    String loopStr = cleanTitle + "   *   " + cleanTitle;
+    int cycle = cleanTitle.length() + 7;
+    int off = mediaState.scrollOffset % cycle;
+    String slice = loopStr.substring(off, off + 19);
+    tft.setTextSize(1);
+    tft.setTextColor(COL_TEXT);
+    tft.setCursor(7, 103);
+    tft.print(slice);
+  }
+}
+
+void drawMusicEqualizer() {
+  static const uint8_t eqLut[8][4] = {
+    { 3, 8, 5, 9 },
+    { 7, 4, 9, 5 },
+    { 4, 9, 6, 3 },
+    { 8, 5, 4, 8 },
+    { 5, 7, 9, 4 },
+    { 9, 4, 6, 7 },
+    { 3, 8, 4, 6 },
+    { 7, 6, 8, 4 }
+  };
+  int bx0 = 54, byBase = 152;
+  tft.fillRect(bx0, 141, 20, 12, COL_BG);
+  if (!mediaState.playing) {
+    // Duraklatildi ikonu (||)
+    tft.fillRect(60, 143, 2, 8, COL_DIM);
+    tft.fillRect(65, 143, 2, 8, COL_DIM);
+    return;
+  }
+  uint16_t acc = getMusicAccentColor();
+  for (int i = 0; i < 4; i++) {
+    uint8_t h = eqLut[mediaState.eqFrame % 8][i];
+    tft.fillRect(bx0 + i * 5, byBase - h, 3, h, (i % 2 == 0) ? acc : COL_TEXT);
+  }
+}
+
+void drawMusicProgressBlock() {
+  uint16_t acc = getMusicAccentColor();
+  // Ilerleme bari alani (y: 129..139) + sol/sag sureler (y: 142..153)
+  tft.fillRect(6, 129, 116, 11, COL_BG);
+  tft.fillRect(6, 142, 42, 11, COL_BG);
+  tft.fillRect(80, 142, 42, 11, COL_BG);
+
+  int barX = 10, barY = 132, barW = 108, barH = 4;
+  tft.fillRoundRect(barX, barY, barW, barH, 2, COL_SURFACE);
+  int fillW = 0;
+  if (mediaState.durSec > 0) {
+    int clampedPos = constrain(mediaState.posSec, 0, mediaState.durSec);
+    fillW = (barW * clampedPos) / mediaState.durSec;
+    if (fillW > 0) {
+      if (fillW < 3) fillW = 3;
+      tft.fillRoundRect(barX, barY, fillW, barH, 2, mediaState.playing ? acc : COL_MUTED);
+      // Apple Music / Spotify tarzinda ufak kaydirici topuz
+      tft.fillCircle(barX + fillW, barY + 2, 2, COL_TEXT);
+    }
+  }
+
+  char pBuf[10], dBuf[10];
+  snprintf(pBuf, sizeof(pBuf), "%d:%02d", mediaState.posSec / 60, mediaState.posSec % 60);
+  snprintf(dBuf, sizeof(dBuf), "%d:%02d", mediaState.durSec / 60, mediaState.durSec % 60);
+
+  tft.setTextSize(1);
+  tft.setTextColor(COL_TEXT);
+  tft.setCursor(10, 143);
+  tft.print(pBuf);
+
+  int dW = strlen(dBuf) * 6;
+  tft.setTextColor(COL_DIM);
+  tft.setCursor(118 - dW, 143);
+  tft.print(dBuf);
+}
+
+void drawMusicCoverBox() {
+  uint16_t acc = getMusicAccentColor();
+  // Dinamik kapak vurgu cercevesi (76x76, icinde 72x72 gercek kapak)
+  tft.drawRoundRect(26, 23, ART_SIZE + 4, ART_SIZE + 4, 4, mediaState.playing ? acc : COL_BORDER);
+  tft.drawRect(27, 24, ART_SIZE + 2, ART_SIZE + 2, COL_BG);
+
+  if (mediaState.artId > 0 && albumArtId == mediaState.artId && (albumArtReady || albumArtRowsRx > 0)) {
+    tft.startWrite();
+    tft.setAddrWindow(28, 25, ART_SIZE, ART_SIZE);
+    tft.writePixels(albumArtBuf, (uint32_t)ART_SIZE * ART_SIZE);
+    tft.endWrite();
+  } else {
+    // Kapak gelene kadar sik plak / nota yer tutucusu
+    tft.fillRect(28, 25, ART_SIZE, ART_SIZE, COL_SURFACE);
+    tft.drawCircle(64, 61, 22, COL_ELEVATED);
+    tft.drawCircle(64, 61, 14, COL_BORDER);
+    tft.fillCircle(59, 66, 4, acc);
+    tft.drawFastVLine(63, 50, 16, acc);
+    tft.drawFastHLine(63, 50, 9, acc);
+    tft.drawFastVLine(72, 50, 12, acc);
+    tft.fillCircle(68, 62, 4, acc);
+  }
+}
+
+void drawPageMusic(bool fullRedraw) {
+  uint16_t dotCol = mediaState.playing ? getMusicAccentColor() : (mediaState.hasTrack ? COL_WARN : COL_DIM);
+  const char* topTitle = (mediaState.source == "spotify") ? "SPOTIFY" : "APPLE MUSIC";
+
+  if (fullRedraw || mediaState.dirtyTrack) {
+    if (fullRedraw) {
+      tft.fillScreen(COL_BG);
+    } else {
+      tft.fillRect(0, 21, 128, 139, COL_BG);
+    }
+    drawTopBar(topTitle, 4, dotCol);
+
+    if (!mediaState.hasTrack) {
+      tft.fillRoundRect(8, 34, 112, 90, 6, COL_SURFACE);
+      tft.drawRoundRect(8, 34, 112, 90, 6, COL_BORDER);
+      tft.fillCircle(58, 64, 4, COL_DIM);
+      tft.drawFastVLine(62, 48, 16, COL_DIM);
+      tft.drawFastHLine(62, 48, 9, COL_DIM);
+      tft.drawFastVLine(71, 48, 12, COL_DIM);
+      tft.fillCircle(67, 60, 4, COL_DIM);
+      drawCenteredText("Calan Parca Yok", 84, 1, COL_TEXT, 18);
+      drawCenteredText("Apple Music / Spotify", 100, 1, COL_DIM, 20);
+      drawBottomHint("BOOT:Gec | 3s:Ayar");
+      mediaState.dirtyTrack = false;
+      mediaState.dirtyTime  = false;
+      return;
+    }
+
+    // 1. Gercek 72x72 Album Kapagi (y: 23..99)
+    drawMusicCoverBox();
+
+    // 2. Sarki Adi (uzunsa yatay akar) + Sanatci (y: 101..126)
+    drawMusicTitleLine();
+    String cleanArtist = toAscii(mediaState.artist);
+    cleanArtist.trim();
+    if (cleanArtist.length() == 0) cleanArtist = topTitle;
+    drawCenteredText(cleanArtist, 116, 1, COL_MUTED, 19);
+
+    // 3. Ilerleme Bari + Sureler + Canli Ekolayzer (y: 129..154)
+    drawMusicProgressBlock();
+    drawMusicEqualizer();
+  } else if (mediaState.dirtyTime && mediaState.hasTrack) {
+    drawMusicProgressBlock();
+  }
+
+  mediaState.dirtyTrack = false;
+  mediaState.dirtyTime  = false;
+}
+
 // ---- AP MODU BILGI EKRANI ----
 void drawPageAPMode() {
   tft.fillScreen(COL_BG);
@@ -1959,6 +2285,7 @@ void renderCurrentPage() {
     case 1: drawPageQR();           break;
     case 2: drawPageQuestDay(true); break;
     case 3: drawPageBambu(true);    break;
+    case 4: drawPageMusic(true);    break;
     default: currentPage = 0; drawPageIdentity(); break;
   }
 }
@@ -2177,6 +2504,24 @@ void setup() {
   bambuState.subtaskName  = "";
   bambuState.dirty        = false;
 
+  mediaState.playing      = false;
+  mediaState.hasTrack     = false;
+  mediaState.source       = "apple";
+  mediaState.title        = "";
+  mediaState.artist       = "";
+  mediaState.posSec       = 0;
+  mediaState.durSec       = 0;
+  mediaState.artId        = 0;
+  mediaState.accentColor  = 0;
+  mediaState.lastRxMs     = 0;
+  mediaState.lastTickMs   = millis();
+  mediaState.eqFrame      = 0;
+  mediaState.lastEqMs     = millis();
+  mediaState.scrollOffset = 0;
+  mediaState.lastScrollMs = millis();
+  mediaState.dirtyTrack   = false;
+  mediaState.dirtyTime    = false;
+
   // Wi-Fi baslangic durumu (Ev Wi-Fi yoksa kapali kalir)
   if (cfg.wifiSsid.length() > 0) {
     WiFi.mode(WIFI_STA);
@@ -2225,6 +2570,38 @@ void loop() {
     questState.dirtyPomo = true;
   }
 
+  // 3b. Apple Music yerel 1 sn sure ilerletme + ekolayzer + baglanti zaman asimi
+  if (mediaState.playing && (now - mediaState.lastRxMs >= QUEST_OFFLINE_MS)) {
+    mediaState.playing = false;
+    mediaState.dirtyTrack = true;
+  }
+  bool pcStreamingMedia = questState.online && (now - mediaState.lastRxMs < 2500);
+  if (!pcStreamingMedia && mediaState.playing && (now - mediaState.lastTickMs >= 1000)) {
+    mediaState.lastTickMs = now;
+    if (mediaState.durSec <= 0 || mediaState.posSec < mediaState.durSec) {
+      mediaState.posSec++;
+      mediaState.dirtyTime = true;
+    }
+  }
+  // Sayfa 5'te sarki aktif calarken 2 dk bekleme ekranini ertele, ekolayzer & uzun basligi akici kaydir
+  if (!apMode && !screensaverActive && currentPage == 4 && mediaState.playing && mediaState.hasTrack) {
+    lastActivityMs = now;
+    if (now - mediaState.lastEqMs >= 260) {
+      mediaState.lastEqMs = now;
+      mediaState.eqFrame = (mediaState.eqFrame + 1) % 8;
+      drawMusicEqualizer();
+    }
+    if (now - mediaState.lastScrollMs >= 320) {
+      mediaState.lastScrollMs = now;
+      String cleanTitle = toAscii(mediaState.title);
+      cleanTitle.trim();
+      if (cleanTitle.length() > 19) {
+        mediaState.scrollOffset = (mediaState.scrollOffset + 1) % (cleanTitle.length() + 7);
+        drawMusicTitleLine();
+      }
+    }
+  }
+
   // 4. TAM EKRAN BEKLEME GIF (SCREENSAVER) ONCELIK YONETICISI:
   //    - Pomodoro aktifse: GIF aninda durur, Sayfa 3 (Pomodoro) acilir, 2 dk sayaci durur!
   //    - Pomodoro aktif degilse: 2 dk (120 sn) etkilesim olmayinca tam ekran secili GIF oynar!
@@ -2261,6 +2638,8 @@ void loop() {
       drawPageQuestDay(false);
     } else if (currentPage == 3 && bambuState.dirty) {
       drawPageBambu(false);
+    } else if (currentPage == 4 && (mediaState.dirtyTrack || mediaState.dirtyTime)) {
+      drawPageMusic(false);
     }
   }
 
