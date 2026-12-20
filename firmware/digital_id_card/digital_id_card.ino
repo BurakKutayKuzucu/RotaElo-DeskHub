@@ -33,6 +33,10 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <qrcode.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 
 // Opsiyonel tam ekran 128x160 RGB565 GIF basligi (yerel kullanima ozel; yoksa yerlesik
 // prosedurel ekran koruyuculara otomatik gecer ve hatasiz derlenir).
@@ -52,7 +56,7 @@
 #define TFT_BL        21   // BLK pini D21'e bagliysa arka isigi acar, 3V3'teyse zararsiz
 #define BTN_BOOT      0    // Dahili BOOT tusu (aktif LOW)
 
-// Unvision 1.8" ST7735S (128x160, BGR, Green Tab)
+// Unvision 1.8" ST7735S: Green Tab fiziksel offset (_colstart=2, _rowstart=1) + setup'ta gercek RGB MADCTL
 #define TFT_TAB_TYPE  INITR_GREENTAB
 #define TFT_ROTATION  2    // 0 = dikey normal, 2 = dikey 180 derece ters
 
@@ -86,9 +90,16 @@ static const uint16_t COL_SPOTIFY  = 0x1DC9; // #1DB954 (Spotify yesili)
 // Canli 72x72 RGB565 album kapagi statik tamponu (~10 KB BSS, sifir heap parcalanmasi)
 static const uint16_t ART_SIZE = 72;
 static uint16_t albumArtBuf[ART_SIZE * ART_SIZE];
-static int      albumArtId     = 0;
-static bool     albumArtReady  = false;
-static uint8_t  albumArtRowsRx = 0;
+static int           albumArtId     = 0;
+static bool          albumArtReady  = false;
+static uint8_t       albumArtRowsRx = 0;
+static bool          albumArtDirty  = false;
+static unsigned long lastArtStripMs = 0;
+
+// Guvenli unsigned millis() sure kontrolu (asla underflow yapmaz!)
+static inline bool elapsedSince(unsigned long now, unsigned long since, unsigned long dur) {
+  return (now >= since) && ((now - since) >= dur);
+}
 
 // ============================================================================
 // 3. VERI YAPILARI VE GLOBAL DURUM
@@ -137,20 +148,30 @@ struct QuestLiveState {
   bool          dirtyTasks;
 };
 
+// Cekirdekler arasi (Core 0 MQTT <-> Core 1 UI) sifir-String guvenli veri yapisi
 struct BambuLiveState {
-  bool          connected;    // LAN MQTT bagli mi?
-  bool          usbMode;      // Son veri USB Serial koprusunden mi geldi?
-  bool          hasData;      // En az bir durum paketi alindi mi?
+  bool          connected;      // LAN MQTT bagli mi?
+  bool          usbMode;        // Son veri USB Serial koprusunden mi geldi?
+  bool          hasData;        // En az bir durum paketi alindi mi?
   unsigned long lastRxMs;
-  int           percent;      // 0..100
-  int           remMin;       // Kalan dakika
-  int           nozTemp;      // C
-  int           nozTarget;    // C
-  int           bedTemp;      // C
-  int           bedTarget;    // C
-  String        gcodeState;   // RUNNING, PAUSE, FINISH, PREPARE, IDLE, FAILED
-  String        subtaskName;  // Kisa baski dosya adi
+  int           percent;        // 0..100
+  int           remMin;         // Kalan dakika
+  int           nozTemp;        // C
+  int           nozTarget;      // C
+  int           bedTemp;        // C
+  int           bedTarget;      // C
+  char          gcodeState[16]; // RUNNING, PAUSE, FINISH, PREPARE, IDLE, FAILED
+  char          subtaskName[40];// Kisa baski dosya adi (ASCII)
   bool          dirty;
+};
+
+struct NetConfigSnap {
+  char     wifiSsid[36];
+  char     wifiPass[68];
+  char     bambuIp[24];
+  char     bambuSerial[28];
+  char     bambuCode[20];
+  uint32_t gen;
 };
 
 struct MediaLiveState {
@@ -159,6 +180,9 @@ struct MediaLiveState {
   String        source;       // "apple" | "spotify"
   String        title;
   String        artist;
+  char          cleanTitle[68];  // Onceden cevrilmis ASCII baslik (sifir heap churn)
+  char          cleanArtist[52]; // Onceden cevrilmis ASCII sanatci
+  int           cleanTitleLen;
   int           posSec;
   int           durSec;
   int           artId;
@@ -169,14 +193,24 @@ struct MediaLiveState {
   unsigned long lastEqMs;
   int           scrollOffset;
   unsigned long lastScrollMs;
-  bool          dirtyTrack;
-  bool          dirtyTime;
+  bool          dirtyMeta;    // Ust bar / baslik / sanatci / cerceve (kapagi silmez!)
+  bool          dirtyLayout;  // Bos <-> Dolu gecisi (tam govde yenileme)
+  bool          dirtyTime;    // Sadece ilerleme bari & sure
 };
 
 CardConfig     cfg;
 QuestLiveState questState;
 BambuLiveState bambuState;
+NetConfigSnap  netCfgSnap;
 MediaLiveState mediaState;
+
+// FreeRTOS Core 0 Ag/MQTT Gorevi ve Kilit Senkronizasyonu
+SemaphoreHandle_t bambuMutex      = nullptr;
+TaskHandle_t      bambuTaskHandle = nullptr;
+volatile bool     gNetPauseReq    = false;
+volatile bool     gNetPaused      = false;
+volatile bool     gWifiConnected  = false;
+volatile int      gCurrentPage    = 0;
 
 Preferences      prefs;
 WebServer        server(80);
@@ -184,23 +218,38 @@ WiFiClientSecure bambuTls;
 Adafruit_ST7735  tft(TFT_CS, TFT_DC, TFT_RST);
 
 int           currentPage       = 0;
+int           pendingPageSwitch = -1; // Serial icinden SPI bloklamadan sayfa gecisi istegi
 bool          apMode            = false;
 bool          screensaverActive = false;
 unsigned long lastActivityMs    = 0;
 
-// Buton durumu (BOOT / GPIO 0)
-bool          btnPressed       = false;
-bool          longPressHandled = false;
-unsigned long btnDownTime      = 0;
-static const unsigned long DEBOUNCE_MS   = 50;
+// Buton durumu (BOOT / GPIO 0 + IRAM donanim kesmesi, <15 ms tepki garantisi)
+bool              btnPressed       = false;
+bool              longPressHandled = false;
+unsigned long     btnDownTime      = 0;
+volatile uint8_t  bootIrqCount     = 0;
+volatile int64_t  bootIrqLastUs    = 0;
+static const unsigned long DEBOUNCE_MS   = 40;
 static const unsigned long LONG_PRESS_MS = 2800; // ~3 sn uzun basis
 
-// USB Serial satir tamponu (sabit boyut -> 1 KB+ yeni sync zarfi icin guvenli)
+void IRAM_ATTR onBootButtonFall() {
+  int64_t nowUs = esp_timer_get_time();
+  if ((nowUs - bootIrqLastUs) >= 140000LL) { // 140 ms donanim debounce
+    bootIrqLastUs = nowUs;
+    uint8_t c = bootIrqCount;
+    if (c < 4) bootIrqCount = (uint8_t)(c + 1);
+  }
+}
+
+// Performans telemetri sayaclari ({"type":"diag"} ile canli olculebilir)
+unsigned long lastRenderMs = 0;
+
+// USB Serial satir tamponu (sabit boyut -> 1 KB+ sync ve art seritleri icin guvenli)
 static const size_t SERIAL_BUF_SIZE = 1280;
 char   serialBuf[SERIAL_BUF_SIZE];
 size_t serialBufLen = 0;
 
-// Wi-Fi STA yeniden baglanma zamanlayicisi
+// Wi-Fi STA yeniden baglanma zamanlayicisi (Core 0 ag gorevine ozel)
 unsigned long lastWifiAttemptMs = 0;
 bool          wifiEverStarted   = false;
 static const unsigned long WIFI_RETRY_MS    = 15000;
@@ -835,6 +884,7 @@ private:
   static void commitField(Field f, const char* v) {
     bool changed = false;
     int iv = (int)roundf(strtof(v, nullptr));
+    if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
     switch (f) {
       case FLD_PERCENT:
         if (iv < 0) iv = 0;
@@ -858,14 +908,38 @@ private:
         if (bambuState.bedTarget != iv) { bambuState.bedTarget = iv; changed = true; }
         break;
       case FLD_STATE: {
-        String s = String(v);
-        s.toUpperCase();
-        if (bambuState.gcodeState != s) { bambuState.gcodeState = s; changed = true; }
+        char tmp[16];
+        size_t i = 0;
+        for (; v[i] && i < sizeof(tmp) - 1; i++) tmp[i] = (char)toupper((unsigned char)v[i]);
+        tmp[i] = '\0';
+        if (strcmp(bambuState.gcodeState, tmp) != 0) {
+          strncpy(bambuState.gcodeState, tmp, sizeof(bambuState.gcodeState) - 1);
+          bambuState.gcodeState[sizeof(bambuState.gcodeState) - 1] = '\0';
+          changed = true;
+        }
         break;
       }
       case FLD_SUBTASK: {
-        String s = cleanPrintName(String(v));
-        if (bambuState.subtaskName != s) { bambuState.subtaskName = s; changed = true; }
+        // Sifir heap tahsisi ile kisa ASCII dosya adi temizleme
+        const char* p = strrchr(v, '/');
+        p = p ? (p + 1) : v;
+        char tmp[40];
+        size_t out = 0;
+        while (*p && out < sizeof(tmp) - 1) {
+          unsigned char c = (unsigned char)*p++;
+          if (c >= 32 && c <= 126) tmp[out++] = (char)c;
+        }
+        tmp[out] = '\0';
+        // .gcode.3mf / .3mf / .gcode uzantisini kirp
+        if (out > 10 && strcmp(tmp + out - 10, ".gcode.3mf") == 0) tmp[out - 10] = '\0';
+        else if (out > 4 && strcmp(tmp + out - 4, ".3mf") == 0)   tmp[out - 4] = '\0';
+        else if (out > 6 && strcmp(tmp + out - 6, ".gcode") == 0) tmp[out - 6] = '\0';
+        if (tmp[0] == '\0') strcpy(tmp, "Baski Dosyasi");
+        if (strcmp(bambuState.subtaskName, tmp) != 0) {
+          strncpy(bambuState.subtaskName, tmp, sizeof(bambuState.subtaskName) - 1);
+          bambuState.subtaskName[sizeof(bambuState.subtaskName) - 1] = '\0';
+          changed = true;
+        }
         break;
       }
       default: break;
@@ -874,10 +948,11 @@ private:
     bambuState.usbMode = false;
     bambuState.lastRxMs = millis();
     if (changed) bambuState.dirty = true;
+    if (bambuMutex) xSemaphoreGive(bambuMutex);
   }
 };
 
-// MQTT 3.1.1 Paket Durum Makinesi
+// MQTT 3.1.1 Paket Durum Makinesi (Yalnizca Core 0 Ag Gorevinde calisir)
 enum MqttRxState {
   RX_HEADER,
   RX_REMLEN,
@@ -900,13 +975,48 @@ uint8_t       mqttPktIdRem    = 0;
 unsigned long lastMqttTryMs   = 0;
 unsigned long lastMqttPingMs  = 0;
 bool          webRoutesInit   = false;
+NetConfigSnap core0NetCfg;
+uint32_t      core0SeenGen    = 0;
 
 static const unsigned long MQTT_RETRY_ACTIVE_MS = 15000; // Sayfa 4 acikken 15 sn
-static const unsigned long MQTT_RETRY_BG_MS     = 60000; // Diger sayfalarda 60 sn (takilma onlenir)
+static const unsigned long MQTT_RETRY_BG_MS     = 60000; // Diger sayfalarda 60 sn
 static const unsigned long MQTT_PING_MS         = 25000;
 
 bool hasBambuConfig() {
   return (cfg.bambuIp.length() >= 7 && cfg.bambuSerial.length() >= 4 && cfg.bambuCode.length() >= 4);
+}
+
+static bool hasBambuConfigCore0() {
+  return (strlen(core0NetCfg.bambuIp) >= 7 &&
+          strlen(core0NetCfg.bambuSerial) >= 4 &&
+          strlen(core0NetCfg.bambuCode) >= 4);
+}
+
+// Core 1 tarafindan cagirilir: guncel Wi-Fi/Bambu ayarlarini Core 0'a guvenle aktarir
+void syncNetConfigFromCfg() {
+  if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
+  strncpy(netCfgSnap.wifiSsid,    cfg.wifiSsid.c_str(),    sizeof(netCfgSnap.wifiSsid) - 1);
+  netCfgSnap.wifiSsid[sizeof(netCfgSnap.wifiSsid) - 1] = '\0';
+  strncpy(netCfgSnap.wifiPass,    cfg.wifiPass.c_str(),    sizeof(netCfgSnap.wifiPass) - 1);
+  netCfgSnap.wifiPass[sizeof(netCfgSnap.wifiPass) - 1] = '\0';
+  strncpy(netCfgSnap.bambuIp,     cfg.bambuIp.c_str(),     sizeof(netCfgSnap.bambuIp) - 1);
+  netCfgSnap.bambuIp[sizeof(netCfgSnap.bambuIp) - 1] = '\0';
+  strncpy(netCfgSnap.bambuSerial, cfg.bambuSerial.c_str(), sizeof(netCfgSnap.bambuSerial) - 1);
+  netCfgSnap.bambuSerial[sizeof(netCfgSnap.bambuSerial) - 1] = '\0';
+  strncpy(netCfgSnap.bambuCode,   cfg.bambuCode.c_str(),   sizeof(netCfgSnap.bambuCode) - 1);
+  netCfgSnap.bambuCode[sizeof(netCfgSnap.bambuCode) - 1] = '\0';
+  netCfgSnap.gen++;
+  if (bambuMutex) xSemaphoreGive(bambuMutex);
+}
+
+// Core 1 tarafindan cagirilir: Bambu durumunun hizli kilitli kopyasini alir
+BambuLiveState getBambuStateSnapshot(bool clearDirty = false) {
+  BambuLiveState snap;
+  if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
+  snap = bambuState;
+  if (clearDirty) bambuState.dirty = false;
+  if (bambuMutex) xSemaphoreGive(bambuMutex);
+  return snap;
 }
 
 static size_t mqttWriteVarLen(uint8_t* dst, uint32_t len) {
@@ -928,28 +1038,31 @@ static size_t mqttWriteStr(uint8_t* dst, const char* s) {
   return 2 + l;
 }
 
-void bambuMqttStop() {
+// Yalnizca Core 0 ag gorevinden cagirilir!
+void bambuMqttStopCore0() {
   if (bambuTls.connected()) {
-    // Nazik DISCONNECT
     uint8_t disc[2] = {0xE0, 0x00};
     bambuTls.write(disc, 2);
-    bambuTls.stop();
   }
-  bool wasConn = bambuState.connected;
-  bambuState.connected = false;
+  bambuTls.stop();
   mqttRxState = RX_HEADER;
   bambuParser.reset();
+
+  if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
+  bool wasConn = bambuState.connected;
+  bambuState.connected = false;
   if (wasConn) bambuState.dirty = true;
+  if (bambuMutex) xSemaphoreGive(bambuMutex);
 }
 
-bool bambuMqttSendConnect() {
+bool bambuMqttSendConnectCore0() {
   char clientId[24];
   snprintf(clientId, sizeof(clientId), "esp32id-%04X", (uint16_t)(ESP.getEfuseMac() & 0xFFFF));
   const char* user = "bblp";
-  const char* pass = cfg.bambuCode.c_str();
+  const char* pass = core0NetCfg.bambuCode;
 
   uint32_t payloadLen = (2 + strlen(clientId)) + (2 + strlen(user)) + (2 + strlen(pass));
-  uint32_t remLen = 10 + payloadLen; // Variable header = 10 byte
+  uint32_t remLen = 10 + payloadLen;
 
   uint8_t pkt[160];
   if (5 + remLen > sizeof(pkt)) return false;
@@ -957,7 +1070,6 @@ bool bambuMqttSendConnect() {
   size_t idx = 0;
   pkt[idx++] = 0x10; // CONNECT
   idx += mqttWriteVarLen(pkt + idx, remLen);
-  // Protocol Name: MQTT, Level: 4 (3.1.1), Flags: 0xC2 (User+Pass+Clean), KeepAlive: 60s
   pkt[idx++] = 0x00; pkt[idx++] = 0x04;
   pkt[idx++] = 'M';  pkt[idx++] = 'Q'; pkt[idx++] = 'T'; pkt[idx++] = 'T';
   pkt[idx++] = 0x04;
@@ -971,9 +1083,10 @@ bool bambuMqttSendConnect() {
   return (bambuTls.write(pkt, idx) == idx);
 }
 
-bool bambuMqttSendSubscribe() {
-  String topic = "device/" + cfg.bambuSerial + "/report";
-  uint32_t remLen = 2 + (2 + topic.length()) + 1;
+bool bambuMqttSendSubscribeCore0() {
+  char topic[64];
+  snprintf(topic, sizeof(topic), "device/%s/report", core0NetCfg.bambuSerial);
+  uint32_t remLen = 2 + (2 + strlen(topic)) + 1;
   uint8_t pkt[128];
   if (5 + remLen > sizeof(pkt)) return false;
 
@@ -981,17 +1094,18 @@ bool bambuMqttSendSubscribe() {
   pkt[idx++] = 0x82; // SUBSCRIBE (QoS 1 zorunlu sabit header)
   idx += mqttWriteVarLen(pkt + idx, remLen);
   pkt[idx++] = 0x00; pkt[idx++] = 0x01; // Packet ID = 1
-  idx += mqttWriteStr(pkt + idx, topic.c_str());
+  idx += mqttWriteStr(pkt + idx, topic);
   pkt[idx++] = 0x00; // Requested QoS 0
 
   return (bambuTls.write(pkt, idx) == idx);
 }
 
-void bambuMqttSendPushAll() {
-  String topic = "device/" + cfg.bambuSerial + "/request";
+void bambuMqttSendPushAllCore0() {
+  char topic[64];
+  snprintf(topic, sizeof(topic), "device/%s/request", core0NetCfg.bambuSerial);
   const char* body = "{\"pushing\":{\"sequence_id\":\"0\",\"command\":\"pushall\"}}";
   uint32_t bodyLen = strlen(body);
-  uint32_t remLen = (2 + topic.length()) + bodyLen;
+  uint32_t remLen = (2 + strlen(topic)) + bodyLen;
 
   uint8_t pkt[192];
   if (5 + remLen > sizeof(pkt)) return;
@@ -999,72 +1113,95 @@ void bambuMqttSendPushAll() {
   size_t idx = 0;
   pkt[idx++] = 0x30; // PUBLISH QoS 0
   idx += mqttWriteVarLen(pkt + idx, remLen);
-  idx += mqttWriteStr(pkt + idx, topic.c_str());
+  idx += mqttWriteStr(pkt + idx, topic);
   memcpy(pkt + idx, body, bodyLen);
   idx += bodyLen;
 
   bambuTls.write(pkt, idx);
 }
 
-void bambuMqttTryConnect() {
-  if (apMode || WiFi.status() != WL_CONNECTED || !hasBambuConfig()) return;
+void bambuMqttTryConnectCore0() {
+  if (gNetPauseReq || WiFi.status() != WL_CONNECTED || !hasBambuConfigCore0()) return;
 
-  bambuMqttStop();
+  bambuMqttStopCore0();
   bambuTls.setInsecure();          // Bambu P2S yerel self-signed TLS sertifikasi
-  bambuTls.setTimeout(2);          // Kisa read timeout (2 sn)
-  bambuTls.setHandshakeTimeout(2); // Kisa TLS el sikisma timeout (2 sn)
+  bambuTls.setHandshakeTimeout(2); // 2 sn TLS el sikisma zaman asimi
 
-  Serial.print("Bambu P2S TLS baglaniliyor: ");
-  Serial.println(cfg.bambuIp);
-
-  if (!bambuTls.connect(cfg.bambuIp.c_str(), 8883)) {
-    Serial.println("P2S TCP/TLS baglanamadi.");
+  // KRITIK DUZELTME: ESP32 Core 3.x'te connect(ip, port, timeout_ms) acikca ms alir!
+  // Eski setTimeout(2) Stream::_timeout'a yazdigi icin 30 sn donmaya yol aciyordu!
+  if (!bambuTls.connect(core0NetCfg.bambuIp, 8883, 1500)) {
+    if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
     bambuState.dirty = true;
+    if (bambuMutex) xSemaphoreGive(bambuMutex);
     return;
   }
 
-  if (!bambuMqttSendConnect()) {
-    bambuMqttStop();
+  if (gNetPauseReq || !bambuMqttSendConnectCore0()) {
+    bambuMqttStopCore0();
     return;
   }
 
-  // CONNACK bekle (kisa non-blocking bekleme, max 1500 ms)
+  // CONNACK bekle (max 1500 ms, AP istegi gelirse aninda iptal)
   unsigned long waitStart = millis();
-  while (bambuTls.available() < 4 && (millis() - waitStart < 1500)) {
-    delay(10);
+  while (bambuTls.available() < 4 && !gNetPauseReq && (millis() - waitStart < 1500)) {
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
-  if (bambuTls.available() < 4) {
-    Serial.println("P2S CONNACK zaman asimi.");
-    bambuMqttStop();
+  if (gNetPauseReq || bambuTls.available() < 4) {
+    bambuMqttStopCore0();
     return;
   }
 
   uint8_t ack[4];
   bambuTls.readBytes(ack, 4);
   if (ack[0] != 0x20 || ack[3] != 0x00) {
-    Serial.print("P2S MQTT reddedildi, kod=");
-    Serial.println(ack[3]);
-    bambuMqttStop();
+    bambuMqttStopCore0();
     return;
   }
 
+  if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
   bambuState.connected = true;
   bambuState.dirty = true;
+  if (bambuMutex) xSemaphoreGive(bambuMutex);
   lastMqttPingMs = millis();
 
-  if (bambuMqttSendSubscribe()) {
-    bambuMqttSendPushAll();
-    Serial.println("Bambu P2S MQTT baglandi ve abone olundu!");
+  if (bambuMqttSendSubscribeCore0()) {
+    bambuMqttSendPushAllCore0();
   }
 }
 
-void bambuMqttLoop() {
-  if (apMode) return;
+void bambuMqttStepCore0() {
+  // Yeni Wi-Fi/Bambu ayari kaydedildiyse mevcut baglantiyi sifirla
+  bool cfgUpdated = false;
+  if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
+  if (netCfgSnap.gen != core0SeenGen) {
+    core0NetCfg = netCfgSnap;
+    core0SeenGen = netCfgSnap.gen;
+    cfgUpdated = true;
+  }
+  if (bambuMutex) xSemaphoreGive(bambuMutex);
 
-  // Wi-Fi STA yonetimi (non-blocking)
-  if (cfg.wifiSsid.length() > 0) {
-    if (WiFi.status() != WL_CONNECTED) {
-      if (bambuState.connected) bambuMqttStop();
+  if (cfgUpdated) {
+    bambuMqttStopCore0();
+    WiFi.disconnect(false);
+    gWifiConnected = false;
+    wifiEverStarted = false;
+    lastWifiAttemptMs = 0;
+    lastMqttTryMs = 0;
+  }
+
+  // Ev Wi-Fi STA yonetimi
+  if (core0NetCfg.wifiSsid[0] != '\0') {
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
+    if (gWifiConnected != wifiOk) {
+      gWifiConnected = wifiOk;
+      if (gCurrentPage == 3 && bambuMutex) {
+        xSemaphoreTake(bambuMutex, portMAX_DELAY);
+        bambuState.dirty = true;
+        xSemaphoreGive(bambuMutex);
+      }
+    }
+    if (!wifiOk) {
+      if (bambuTls.connected()) bambuMqttStopCore0();
       unsigned long now = millis();
       if (!wifiEverStarted || (now - lastWifiAttemptMs >= WIFI_RETRY_MS)) {
         wifiEverStarted = true;
@@ -1073,28 +1210,30 @@ void bambuMqttLoop() {
         WiFi.mode(WIFI_STA);
         WiFi.setTxPower(WIFI_POWER_11dBm); // USB beslemede brownout/reset onleme
         WiFi.setAutoReconnect(true);
-        WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
-        Serial.print("Ev Wi-Fi baglaniliyor: ");
-        Serial.println(cfg.wifiSsid);
-        if (currentPage == 3) bambuState.dirty = true;
+        WiFi.begin(core0NetCfg.wifiSsid, core0NetCfg.wifiPass);
       }
       return;
     }
   } else {
-    if (bambuState.connected) bambuMqttStop();
+    gWifiConnected = false;
+    if (bambuTls.connected()) bambuMqttStopCore0();
     return;
   }
 
-  if (!hasBambuConfig()) return;
+  if (!hasBambuConfigCore0()) return;
 
-  // MQTT bagli degilse periyodik yeniden dene (Sayfa 4 disinda daha seyrek)
-  if (!bambuState.connected || !bambuTls.connected()) {
-    if (bambuState.connected) bambuMqttStop();
+  bool isConn = false;
+  if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
+  isConn = bambuState.connected;
+  if (bambuMutex) xSemaphoreGive(bambuMutex);
+
+  if (!isConn || !bambuTls.connected()) {
+    if (isConn) bambuMqttStopCore0();
     unsigned long now = millis();
-    unsigned long retryInterval = (currentPage == 3) ? MQTT_RETRY_ACTIVE_MS : MQTT_RETRY_BG_MS;
+    unsigned long retryInterval = (gCurrentPage == 3) ? MQTT_RETRY_ACTIVE_MS : MQTT_RETRY_BG_MS;
     if (lastMqttTryMs == 0 || (now - lastMqttTryMs >= retryInterval)) {
       lastMqttTryMs = now;
-      bambuMqttTryConnect();
+      bambuMqttTryConnectCore0();
     }
     return;
   }
@@ -1105,74 +1244,64 @@ void bambuMqttLoop() {
     lastMqttPingMs = now;
     uint8_t ping[2] = {0xC0, 0x00};
     if (bambuTls.write(ping, 2) != 2) {
-      bambuMqttStop();
+      bambuMqttStopCore0();
       return;
     }
   }
 
-  // Gelen byte'lari bloke etmeden kucuk dilimler halinde stream-parse et
-  int budget = 512;
-  while (bambuTls.available() > 0 && budget-- > 0) {
-    int bi = bambuTls.read();
-    if (bi < 0) break;
-    uint8_t b = (uint8_t)bi;
+  // Gelen MQTT byte'larini Core 0'da hizli blok okuma ile stream-parse et
+  uint8_t rxChunk[256];
+  int passes = 8;
+  while (passes-- > 0 && !gNetPauseReq) {
+    int avail = bambuTls.available();
+    if (avail <= 0) break;
+    int toRead = (avail > (int)sizeof(rxChunk)) ? (int)sizeof(rxChunk) : avail;
+    int got = bambuTls.read(rxChunk, toRead);
+    if (got <= 0) break;
 
-    switch (mqttRxState) {
-      case RX_HEADER:
-        mqttPktType  = b & 0xF0;
-        mqttPktFlags = b & 0x0F;
-        mqttRemLen   = 0;
-        mqttMult     = 1;
-        mqttRxState  = RX_REMLEN;
-        break;
-
-      case RX_REMLEN:
-        mqttRemLen += (uint32_t)(b & 0x7F) * mqttMult;
-        mqttMult *= 128;
-        if ((b & 0x80) == 0) {
-          if (mqttRemLen == 0) {
-            mqttRxState = RX_HEADER;
-          } else if (mqttPktType == 0x30) { // PUBLISH
-            mqttRxState = RX_PUB_TOPIC_LEN_HI;
-          } else {
-            mqttRxState = RX_SKIP_BYTES;
-          }
-        }
-        break;
-
-      case RX_PUB_TOPIC_LEN_HI:
-        if (mqttRemLen < 2) { mqttRxState = RX_HEADER; break; }
-        mqttTopicRem = ((uint16_t)b) << 8;
-        mqttRemLen--;
-        mqttRxState = RX_PUB_TOPIC_LEN_LO;
-        break;
-
-      case RX_PUB_TOPIC_LEN_LO:
-        mqttTopicRem |= b;
-        mqttRemLen--;
-        mqttPktIdRem = ((mqttPktFlags & 0x06) != 0) ? 2 : 0;
-        if ((uint32_t)mqttTopicRem + mqttPktIdRem > mqttRemLen) {
-          // Bozuk paket korumasi
-          mqttRxState = RX_HEADER;
+    for (int i = 0; i < got; i++) {
+      uint8_t b = rxChunk[i];
+      switch (mqttRxState) {
+        case RX_HEADER:
+          mqttPktType  = b & 0xF0;
+          mqttPktFlags = b & 0x0F;
+          mqttRemLen   = 0;
+          mqttMult     = 1;
+          mqttRxState  = RX_REMLEN;
           break;
-        }
-        if (mqttTopicRem > 0) {
-          mqttRxState = RX_PUB_TOPIC_SKIP;
-        } else if (mqttPktIdRem > 0) {
-          mqttRxState = RX_PUB_PKTID_SKIP;
-        } else if (mqttRemLen > 0) {
-          bambuParser.reset();
-          mqttRxState = RX_PUB_PAYLOAD;
-        } else {
-          mqttRxState = RX_HEADER;
-        }
-        break;
 
-      case RX_PUB_TOPIC_SKIP:
-        mqttTopicRem--;
-        mqttRemLen--;
-        if (mqttTopicRem == 0) {
-          if (mqttPktIdRem > 0) {
+        case RX_REMLEN:
+          mqttRemLen += (uint32_t)(b & 0x7F) * mqttMult;
+          mqttMult *= 128;
+          if ((b & 0x80) == 0) {
+            if (mqttRemLen == 0) {
+              mqttRxState = RX_HEADER;
+            } else if (mqttPktType == 0x30) { // PUBLISH
+              mqttRxState = RX_PUB_TOPIC_LEN_HI;
+            } else {
+              mqttRxState = RX_SKIP_BYTES;
+            }
+          }
+          break;
+
+        case RX_PUB_TOPIC_LEN_HI:
+          if (mqttRemLen < 2) { mqttRxState = RX_HEADER; break; }
+          mqttTopicRem = ((uint16_t)b) << 8;
+          mqttRemLen--;
+          mqttRxState = RX_PUB_TOPIC_LEN_LO;
+          break;
+
+        case RX_PUB_TOPIC_LEN_LO:
+          mqttTopicRem |= b;
+          mqttRemLen--;
+          mqttPktIdRem = ((mqttPktFlags & 0x06) != 0) ? 2 : 0;
+          if ((uint32_t)mqttTopicRem + mqttPktIdRem > mqttRemLen) {
+            mqttRxState = RX_HEADER;
+            break;
+          }
+          if (mqttTopicRem > 0) {
+            mqttRxState = RX_PUB_TOPIC_SKIP;
+          } else if (mqttPktIdRem > 0) {
             mqttRxState = RX_PUB_PKTID_SKIP;
           } else if (mqttRemLen > 0) {
             bambuParser.reset();
@@ -1180,43 +1309,123 @@ void bambuMqttLoop() {
           } else {
             mqttRxState = RX_HEADER;
           }
-        }
-        break;
+          break;
 
-      case RX_PUB_PKTID_SKIP:
-        mqttPktIdRem--;
-        mqttRemLen--;
-        if (mqttPktIdRem == 0) {
-          if (mqttRemLen > 0) {
-            bambuParser.reset();
-            mqttRxState = RX_PUB_PAYLOAD;
-          } else {
+        case RX_PUB_TOPIC_SKIP:
+          mqttTopicRem--;
+          mqttRemLen--;
+          if (mqttTopicRem == 0) {
+            if (mqttPktIdRem > 0) {
+              mqttRxState = RX_PUB_PKTID_SKIP;
+            } else if (mqttRemLen > 0) {
+              bambuParser.reset();
+              mqttRxState = RX_PUB_PAYLOAD;
+            } else {
+              mqttRxState = RX_HEADER;
+            }
+          }
+          break;
+
+        case RX_PUB_PKTID_SKIP:
+          mqttPktIdRem--;
+          mqttRemLen--;
+          if (mqttPktIdRem == 0) {
+            if (mqttRemLen > 0) {
+              bambuParser.reset();
+              mqttRxState = RX_PUB_PAYLOAD;
+            } else {
+              mqttRxState = RX_HEADER;
+            }
+          }
+          break;
+
+        case RX_PUB_PAYLOAD:
+          bambuParser.feed((char)b);
+          mqttRemLen--;
+          if (mqttRemLen == 0) {
             mqttRxState = RX_HEADER;
           }
-        }
-        break;
+          break;
 
-      case RX_PUB_PAYLOAD:
-        bambuParser.feed((char)b);
-        mqttRemLen--;
-        if (mqttRemLen == 0) {
-          mqttRxState = RX_HEADER;
-        }
-        break;
-
-      case RX_SKIP_BYTES:
-        mqttRemLen--;
-        if (mqttRemLen == 0) {
-          mqttRxState = RX_HEADER;
-        }
-        break;
+        case RX_SKIP_BYTES:
+          mqttRemLen--;
+          if (mqttRemLen == 0) {
+            mqttRxState = RX_HEADER;
+          }
+          break;
+      }
     }
+  }
+}
+
+// FreeRTOS Core 0 Arka Plan Ag Gorevi: Wi-Fi + TLS/MQTT ASLA Core 1 UI/BOOT'u dondurmaz!
+void bambuNetworkTask(void* /*pvParameters*/) {
+  for (;;) {
+    if (gNetPauseReq) {
+      if (!gNetPaused) {
+        bambuMqttStopCore0();
+        WiFi.disconnect(true);
+        gWifiConnected = false;
+        gNetPaused = true;
+      }
+      vTaskDelay(pdMS_TO_TICKS(40));
+      continue;
+    }
+    if (gNetPaused) {
+      gNetPaused = false;
+      wifiEverStarted = false;
+      lastWifiAttemptMs = 0;
+      lastMqttTryMs = 0;
+    }
+
+    bambuMqttStepCore0();
+    vTaskDelay(pdMS_TO_TICKS(25));
   }
 }
 
 // ============================================================================
 // 8. USB SERIAL JSON KOPRUSU (115200 baud, Non-Blocking)
 // ============================================================================
+// Per-row 72-bit kapak tamlik bitmask'i (9 byte, her serit yuksekliginde %100 kesin dogrulama)
+static uint8_t albumArtRowMask[9] = {0};
+
+static inline void albumArtResetMask() {
+  memset(albumArtRowMask, 0, sizeof(albumArtRowMask));
+  albumArtRowsRx = 0;
+  albumArtReady = false;
+}
+
+static uint8_t albumArtCountRows(uint8_t* firstMissingOut = nullptr) {
+  uint8_t count = 0;
+  bool foundMiss = false;
+  uint8_t firstMiss = ART_SIZE;
+  for (uint8_t r = 0; r < ART_SIZE; r++) {
+    if (albumArtRowMask[r >> 3] & (1u << (r & 7))) {
+      count++;
+    } else if (!foundMiss) {
+      foundMiss = true;
+      firstMiss = r;
+    }
+  }
+  if (firstMissingOut) *firstMissingOut = firstMiss;
+  return count;
+}
+
+static void cacheMediaCleanStrings(const String& rawTitle, const String& rawArtist, const String& src) {
+  String ct = toAscii(rawTitle);
+  ct.trim();
+  if (ct.length() == 0) ct = "Bilinmeyen Parca";
+  strncpy(mediaState.cleanTitle, ct.c_str(), sizeof(mediaState.cleanTitle) - 1);
+  mediaState.cleanTitle[sizeof(mediaState.cleanTitle) - 1] = '\0';
+  mediaState.cleanTitleLen = (int)strlen(mediaState.cleanTitle);
+
+  String ca = toAscii(rawArtist);
+  ca.trim();
+  if (ca.length() == 0) ca = (src == "spotify") ? "SPOTIFY" : "APPLE MUSIC";
+  strncpy(mediaState.cleanArtist, ca.c_str(), sizeof(mediaState.cleanArtist) - 1);
+  mediaState.cleanArtist[sizeof(mediaState.cleanArtist) - 1] = '\0';
+}
+
 void handleSerialJsonLine(const char* line) {
   String type;
   if (!jsonGetString(line, "type", type, 16)) return;
@@ -1371,19 +1580,47 @@ void handleSerialJsonLine(const char* line) {
       bool prevPlaying = mediaState.playing;
       uint16_t accCol = (mAccent > 0 && mAccent <= 0xFFFF) ? (uint16_t)mAccent : 0;
 
-      if (hadPlay && mediaState.playing != mPlay)       { mediaState.playing = mPlay; mediaState.dirtyTrack = true; }
-      if (mediaState.hasTrack != mHas)                  { mediaState.hasTrack = mHas; mediaState.dirtyTrack = true; }
-      if (mediaState.source != mSrc)                    { mediaState.source = mSrc; mediaState.dirtyTrack = true; }
-      if (mediaState.accentColor != accCol)             { mediaState.accentColor = accCol; mediaState.dirtyTrack = true; }
-      if (mediaState.title != mTitle)                   { mediaState.title = mTitle; mediaState.scrollOffset = 0; mediaState.dirtyTrack = true; }
-      if (mediaState.artist != mArtist)                 { mediaState.artist = mArtist; mediaState.dirtyTrack = true; }
+      if (mediaState.hasTrack != mHas) {
+        mediaState.hasTrack = mHas;
+        mediaState.dirtyLayout = true;
+      }
+      if (hadPlay && mediaState.playing != mPlay) {
+        mediaState.playing = mPlay;
+        mediaState.dirtyMeta = true;
+        mediaState.dirtyTime = true;
+      }
+      if (mediaState.source != mSrc) {
+        mediaState.source = mSrc;
+        mediaState.dirtyMeta = true;
+      }
+      if (mediaState.accentColor != accCol) {
+        mediaState.accentColor = accCol;
+        mediaState.dirtyMeta = true;
+        mediaState.dirtyTime = true;
+      }
+      bool textChanged = false;
+      if (mediaState.title != mTitle) {
+        mediaState.title = mTitle;
+        mediaState.scrollOffset = 0;
+        mediaState.dirtyMeta = true;
+        textChanged = true;
+      }
+      if (mediaState.artist != mArtist) {
+        mediaState.artist = mArtist;
+        mediaState.dirtyMeta = true;
+        textChanged = true;
+      }
+      if (textChanged || mediaState.cleanTitle[0] == '\0') {
+        cacheMediaCleanStrings(mediaState.title, mediaState.artist, mediaState.source);
+      }
       if (mediaState.artId != mArtId) {
         mediaState.artId = mArtId;
         if (mArtId != albumArtId) {
-          albumArtReady = false;
-          albumArtRowsRx = 0;
+          albumArtResetMask();
+          albumArtDirty = true; // Yeni parca -> yer tutucu ciz (sonra seritler canli boyanir)
+        } else if (albumArtReady || albumArtRowsRx > 0) {
+          albumArtDirty = true;
         }
-        mediaState.dirtyTrack = true;
       }
       if (mediaState.posSec != mPos || mediaState.durSec != mDur) {
         mediaState.posSec = mPos;
@@ -1393,14 +1630,14 @@ void handleSerialJsonLine(const char* line) {
       mediaState.lastRxMs = millis();
       mediaState.lastTickMs = millis();
 
-      // Sarki yeni basladiginda (durdu -> caliyor) ve Pomodoro/aktif 3D baski izlenmiyorsa Sayfa 5'e gec
-      bool watchingActivePrint = (currentPage == 3 && bambuState.gcodeState == "RUNNING");
+      // Sarki yeni basladiginda (durdu -> caliyor) ve Pomodoro/aktif 3D baski izlenmiyorsa
+      // SPI'yi serial dongusu icinde bloklamadan Sayfa 5'e gecis istegi birak!
+      BambuLiveState bSnap = getBambuStateSnapshot(false);
+      bool watchingActivePrint = (currentPage == 3 && strcmp(bSnap.gcodeState, "RUNNING") == 0);
       if (!prevPlaying && mediaState.playing && mediaState.hasTrack && !isPomodoroActive() && !watchingActivePrint && !apMode) {
         lastActivityMs = millis();
         if (screensaverActive || currentPage != 4) {
-          screensaverActive = false;
-          currentPage = 4;
-          renderCurrentPage();
+          pendingPageSwitch = 4;
         }
       }
     }
@@ -1416,36 +1653,54 @@ void handleSerialJsonLine(const char* line) {
       if (id > 0 && dPtr && *dPtr == '"' && y >= 0 && h > 0 && (y + h) <= ART_SIZE) {
         if (albumArtId != id) {
           albumArtId = id;
-          albumArtReady = false;
-          albumArtRowsRx = 0;
+          albumArtResetMask();
           memset(albumArtBuf, 0, sizeof(albumArtBuf));
         }
         uint8_t* dst = (uint8_t*)&albumArtBuf[y * ART_SIZE];
         size_t expected = (size_t)h * ART_SIZE * 2;
         size_t decoded = decodeBase64ToBytes(dPtr + 1, dst, expected);
         if (decoded >= expected) {
-          albumArtRowsRx += (uint8_t)h;
-          if (y + h >= ART_SIZE || albumArtRowsRx >= ART_SIZE) {
-            albumArtReady = true;
+          lastArtStripMs = millis();
+          for (int r = y; r < y + h; r++) {
+            albumArtRowMask[r >> 3] |= (uint8_t)(1u << (r & 7));
           }
-          // Sayfa 5 aciksa gelen 4 satirlik seridi aninda ekrana bas (canli progresif cizim!)
-          if (!apMode && !screensaverActive && currentPage == 4 && mediaState.hasTrack) {
+          uint8_t firstMiss = ART_SIZE;
+          albumArtRowsRx = albumArtCountRows(&firstMiss);
+
+          // Tek SPI burst'u ile seridi dogrudan ekrana bas (Sayfa 5 aciksa)
+          if (!apMode && !screensaverActive && pendingPageSwitch < 0 && currentPage == 4 && mediaState.hasTrack) {
             tft.startWrite();
             tft.setAddrWindow(28, 25 + y, ART_SIZE, h);
             tft.writePixels(&albumArtBuf[y * ART_SIZE], (uint32_t)h * ART_SIZE);
             tft.endWrite();
+          } else {
+            albumArtDirty = true;
+          }
+
+          if (albumArtRowsRx >= ART_SIZE) {
+            bool newlyDone = !albumArtReady;
+            albumArtReady = true;
+            if (newlyDone || (y + h >= ART_SIZE)) {
+              Serial.printf("{\"ok\":true,\"rx\":\"art_done\",\"id\":%d}\n", id);
+            }
+          } else if (y + h >= ART_SIZE) {
+            // Son serit geldi ama arada eksik satir var -> PC'ye eksigi bildir (otomatik telafi!)
+            Serial.printf("{\"ok\":false,\"rx\":\"art_miss\",\"id\":%d,\"rows\":%u,\"first\":%u}\n",
+                          id, (unsigned)albumArtRowsRx, (unsigned)firstMiss);
           }
         }
       }
     }
 
   } else if (type == "bambu") {
-    // Yedek USB Serial Bambu koprusu
+    // Yedek USB Serial Bambu koprusu (Core 0/1 mutex korumali)
     String st, fn;
     int v = 0;
-    if (jsonGetString(line, "state", st, 16)) {
+    if (bambuMutex) xSemaphoreTake(bambuMutex, portMAX_DELAY);
+    if (jsonGetString(line, "state", st, 15)) {
       st.toUpperCase();
-      bambuState.gcodeState = st;
+      strncpy(bambuState.gcodeState, st.c_str(), sizeof(bambuState.gcodeState) - 1);
+      bambuState.gcodeState[sizeof(bambuState.gcodeState) - 1] = '\0';
     }
     if (jsonGetInt(line, "pct", v))  bambuState.percent   = constrain(v, 0, 100);
     if (jsonGetInt(line, "rem", v))  bambuState.remMin    = max(0, v);
@@ -1453,28 +1708,27 @@ void handleSerialJsonLine(const char* line) {
     if (jsonGetInt(line, "nozT", v)) bambuState.nozTarget = v;
     if (jsonGetInt(line, "bed", v))  bambuState.bedTemp   = v;
     if (jsonGetInt(line, "bedT", v)) bambuState.bedTarget = v;
-    if (jsonGetString(line, "file", fn, 40)) {
-      bambuState.subtaskName = cleanPrintName(fn);
+    if (jsonGetString(line, "file", fn, 39)) {
+      String clean = cleanPrintName(fn);
+      strncpy(bambuState.subtaskName, clean.c_str(), sizeof(bambuState.subtaskName) - 1);
+      bambuState.subtaskName[sizeof(bambuState.subtaskName) - 1] = '\0';
     }
     bambuState.hasData = true;
     bambuState.usbMode = true;
     bambuState.lastRxMs = millis();
     bambuState.dirty = true;
+    if (bambuMutex) xSemaphoreGive(bambuMutex);
     Serial.println("{\"ok\":true,\"rx\":\"bambu\"}");
 
   } else if (type == "wifi") {
-    // Hizli USB uzerinden Wi-Fi SSID / Sifre duzeltme
+    // Hizli USB uzerinden Wi-Fi SSID / Sifre duzeltme (Core 0 otomatik yeniden baglanir)
     String s, p;
     bool ch = false;
     if (jsonGetString(line, "ssid", s, 32)) { s.trim(); cfg.wifiSsid = s; ch = true; }
     if (jsonGetString(line, "pass", p, 64)) { cfg.wifiPass = p; ch = true; }
     if (ch) {
       saveConfig();
-      bambuMqttStop();
-      WiFi.disconnect(false);
-      wifiEverStarted = false;
-      lastWifiAttemptMs = 0;
-      lastMqttTryMs = 0;
+      syncNetConfigFromCfg();
       Serial.println("{\"ok\":true,\"rx\":\"wifi\"}");
     }
   } else if (type == "screensaver") {
@@ -1491,11 +1745,26 @@ void handleSerialJsonLine(const char* line) {
       renderCurrentPage();
     }
     Serial.println("{\"ok\":true,\"rx\":\"screensaver\"}");
+  } else if (type == "diag") {
+    // Canli performans & bellek teshis paketi
+    BambuLiveState bSnap = getBambuStateSnapshot(false);
+    Serial.printf("{\"ok\":true,\"rx\":\"diag\",\"heap\":%u,\"min_heap\":%u,\"page\":%d,\"render_ms\":%lu,\"art_id\":%d,\"art_rows\":%u,\"art_ready\":%s,\"wifi\":%s,\"bambu\":%s}\n",
+                  (unsigned)ESP.getFreeHeap(),
+                  (unsigned)ESP.getMinFreeHeap(),
+                  currentPage,
+                  lastRenderMs,
+                  albumArtId,
+                  (unsigned)albumArtRowsRx,
+                  albumArtReady ? "true" : "false",
+                  gWifiConnected ? "true" : "false",
+                  bSnap.connected ? "true" : "false");
   }
 }
 
 void serialBridgeLoop() {
-  while (Serial.available() > 0) {
+  int linesHandled = 0;
+  // Tek turda max 8 satir isle, fakat BOOT tusuna basildiysa aninda kes ve UI'a don!
+  while (Serial.available() > 0 && linesHandled < 8 && bootIrqCount == 0) {
     char c = (char)Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
@@ -1503,6 +1772,7 @@ void serialBridgeLoop() {
         serialBuf[serialBufLen] = '\0';
         handleSerialJsonLine(serialBuf);
         serialBufLen = 0;
+        linesHandled++;
       }
     } else if (serialBufLen < SERIAL_BUF_SIZE - 1) {
       serialBuf[serialBufLen++] = c;
@@ -1514,21 +1784,51 @@ void serialBridgeLoop() {
 }
 
 // ============================================================================
-// 9. EKRAN CIZIM FONKSIYONLARI (Titremesiz Kismi Guncelleme Destekli)
+// 9. EKRAN CIZIM FONKSIYONLARI (Yuksek Hizli SPI + Titremesiz Kismi Guncelleme)
 // ============================================================================
-void drawTopBar(const char* leftLabel, int pageIndex, uint16_t dotColor) {
-  tft.fillRect(0, 0, 128, 20, COL_SURFACE);
-  tft.drawFastHLine(0, 20, 128, COL_BORDER);
+// 256-piksellik onceden byte-swapped statik bloklarla Adafruit'in 32px fillRect'inden ~4x daha hizli!
+void fastFillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+  if (w <= 0 || h <= 0) return;
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > 128) w = 128 - x;
+  if (y + h > 160) h = 160 - y;
+  if (w <= 0 || h <= 0) return;
 
-  tft.fillCircle(9, 10, 3, dotColor);
+  static uint16_t fillBuf[256];
+  uint16_t swapped = (uint16_t)((color << 8) | (color >> 8));
+  uint32_t total = (uint32_t)w * (uint32_t)h;
+  uint32_t chunk = (total < 256) ? total : 256;
+  for (uint32_t i = 0; i < chunk; i++) fillBuf[i] = swapped;
+
+  tft.startWrite();
+  tft.setAddrWindow(x, y, w, h);
+  while (total > 0) {
+    uint32_t n = (total < 256) ? total : 256;
+    tft.writePixels(fillBuf, n, true, true);
+    total -= n;
+  }
+  tft.endWrite();
+}
+
+static inline void fastFillScreen(uint16_t color) {
+  fastFillRect(0, 0, 128, 160, color);
+}
+
+void drawTopBar(const char* leftLabel, int pageIndex, uint16_t dotColor) {
+  fastFillRect(0, 0, 128, 21, COL_SURFACE);
+  tft.drawFastHLine(0, 21, 128, COL_BORDER);
+
+  // Kasa ust cercevesinden tam kurtarmak icin y=9..16 hizalamasi
+  tft.fillCircle(9, 12, 3, dotColor);
 
   tft.setTextSize(1);
   tft.setTextColor(COL_MUTED);
-  tft.setCursor(17, 6);
+  tft.setCursor(17, 9);
   tft.print(truncateText(toAscii(String(leftLabel)), 13));
 
   tft.setTextColor(COL_DIM);
-  tft.setCursor(104, 6);
+  tft.setCursor(102, 9);
   tft.print(pageIndex + 1);
   tft.print("/");
   tft.print(TOTAL_PAGES);
@@ -1541,7 +1841,7 @@ void drawBottomHint(const char* text) {
 
 // ---- SAYFA 1: Dijital Kimlik Karti ----
 void drawPageIdentity() {
-  tft.fillScreen(COL_BG);
+  fastFillScreen(COL_BG);
   drawTopBar(cfg.status.c_str(), 0, COL_ONLINE);
 
   // Monogram / Rozet kutusu
@@ -1612,17 +1912,20 @@ static void drawQrToTft(esp_qrcode_handle_t qrcode) {
 
   int startX = boxX + pad;
   int startY = boxY + pad;
+  // ~450 ayri SPI islemini TEK SPI transaction icine al (~5x daha hizli QR cizimi!)
+  tft.startWrite();
   for (int y = 0; y < qrSize; y++) {
     for (int x = 0; x < qrSize; x++) {
       if (esp_qrcode_get_module(qrcode, x, y)) {
-        tft.fillRect(startX + x * scale, startY + y * scale, scale, scale, ST77XX_BLACK);
+        tft.writeFillRect(startX + x * scale, startY + y * scale, scale, scale, ST77XX_BLACK);
       }
     }
   }
+  tft.endWrite();
 }
 
 void drawPageQR() {
-  tft.fillScreen(COL_BG);
+  fastFillScreen(COL_BG);
   drawTopBar("QR CODE", 1, COL_ACCENT);
 
   String url = cfg.qrUrl;
@@ -1683,17 +1986,23 @@ String lastFullGifId      = "";
 #ifdef HAS_CUSTOM_PROGMEM_GIF
 void drawFullscreenCustomGif(uint8_t frame) {
   const uint8_t f = frame % GENGAR_FRAMES;
-  uint16_t lineBuf[128];
+  // 4 satiri (512 px = 1 KB) onceden byte-swapped tek SPI burst'uyla bas (160 -> 40 transfer!)
+  static uint16_t chunkBuf[GENGAR_W * 4];
 
   tft.startWrite();
   tft.setAddrWindow(0, 0, GENGAR_W, GENGAR_H);
-  for (uint16_t y = 0; y < GENGAR_H; y++) {
-    uint32_t rowBase = (uint32_t)y * GENGAR_W;
-    for (uint16_t x = 0; x < GENGAR_W; x++) {
-      uint8_t idx = pgm_read_byte(&GENGAR_FRAME_DATA[f][rowBase + x]);
-      lineBuf[x] = pgm_read_word(&GENGAR_PALETTE[idx]);
+  for (uint16_t y = 0; y < GENGAR_H; y += 4) {
+    uint16_t rows = (y + 4 <= GENGAR_H) ? 4 : (GENGAR_H - y);
+    uint32_t outIdx = 0;
+    for (uint16_t r = 0; r < rows; r++) {
+      uint32_t rowBase = (uint32_t)(y + r) * GENGAR_W;
+      for (uint16_t x = 0; x < GENGAR_W; x++) {
+        uint8_t idx = pgm_read_byte(&GENGAR_FRAME_DATA[f][rowBase + x]);
+        uint16_t c = pgm_read_word(&GENGAR_PALETTE[idx]);
+        chunkBuf[outIdx++] = (uint16_t)((c << 8) | (c >> 8));
+      }
     }
-    tft.writePixels(lineBuf, GENGAR_W);
+    tft.writePixels(chunkBuf, outIdx, true, true);
   }
   tft.endWrite();
 }
@@ -1701,7 +2010,7 @@ void drawFullscreenCustomGif(uint8_t frame) {
 
 void drawFullscreenFallbackAnim(uint8_t frame, bool firstDraw) {
   if (firstDraw) {
-    tft.fillScreen(COL_BG);
+    fastFillScreen(COL_BG);
     tft.drawRoundRect(4, 4, 120, 152, 8, COL_BORDER);
   }
   // Yalnizca orta animasyon penceresini guncelle (tam ekran fillScreen YOK)
@@ -1883,7 +2192,7 @@ void drawQuestTasksBlock() {
 
 void drawPageQuestDay(bool fullRedraw) {
   if (fullRedraw) {
-    tft.fillScreen(COL_BG);
+    fastFillScreen(COL_BG);
     drawTopBar("ROTAELO", 2, questState.online ? COL_ONLINE : COL_FACEIT);
     drawQuestHeaderBlock();
     drawQuestPomoBlock(true);
@@ -1910,30 +2219,31 @@ int  lastBambuViewMode = -1; // -1: bilinmiyor, 0: ayar yok, 1: baglanti bekliyo
 bool lastBambuUsbMode  = false;
 
 void drawPageBambu(bool fullRedraw) {
-  bool activeLink = bambuState.connected || (bambuState.usbMode && bambuState.hasData);
+  BambuLiveState bSnap = getBambuStateSnapshot(true);
+  bool activeLink = bSnap.connected || (bSnap.usbMode && bSnap.hasData);
   int viewMode = 2;
-  if (!bambuState.hasData && (!hasBambuConfig() || cfg.wifiSsid.length() == 0)) {
+  if (!bSnap.hasData && (!hasBambuConfig() || cfg.wifiSsid.length() == 0)) {
     viewMode = 0;
-  } else if (!activeLink || !bambuState.hasData) {
+  } else if (!activeLink || !bSnap.hasData) {
     viewMode = 1;
   }
 
   uint16_t stateCol = COL_DIM;
   const char* stateLabel = "BEKLIYOR";
   if (viewMode == 2) {
-    if (bambuState.gcodeState == "RUNNING") {
+    if (strcmp(bSnap.gcodeState, "RUNNING") == 0) {
       stateCol = COL_ONLINE;
       stateLabel = "YAZDIRILIYOR";
-    } else if (bambuState.gcodeState == "PAUSE") {
+    } else if (strcmp(bSnap.gcodeState, "PAUSE") == 0) {
       stateCol = COL_WARN;
       stateLabel = "DURAKLATILDI";
-    } else if (bambuState.gcodeState == "FINISH") {
+    } else if (strcmp(bSnap.gcodeState, "FINISH") == 0) {
       stateCol = COL_ACCENT;
       stateLabel = "TAMAMLANDI";
-    } else if (bambuState.gcodeState == "PREPARE") {
+    } else if (strcmp(bSnap.gcodeState, "PREPARE") == 0) {
       stateCol = COL_WARN;
       stateLabel = "HAZIRLANIYOR";
-    } else if (bambuState.gcodeState == "FAILED") {
+    } else if (strcmp(bSnap.gcodeState, "FAILED") == 0) {
       stateCol = COL_DANGER;
       stateLabel = "BASKI HATASI";
     } else {
@@ -1946,12 +2256,12 @@ void drawPageBambu(bool fullRedraw) {
   lastBambuViewMode = viewMode;
 
   if (fullRedraw) {
-    tft.fillScreen(COL_BG);
+    fastFillScreen(COL_BG);
   }
   drawTopBar("BAMBU P2S", 3, stateCol);
 
-  if (needClear) {
-    tft.fillRect(0, 21, 128, 139, COL_BG);
+  if (needClear && !fullRedraw) {
+    fastFillRect(0, 22, 128, 138, COL_BG);
   }
 
   // Durum A: Ayar yapilmamis ve USB verisi de yok
@@ -1963,7 +2273,6 @@ void drawPageBambu(bool fullRedraw) {
     drawCenteredText("192.168.4.1'den", 80, 1, COL_ACCENT, 19);
     drawCenteredText("Wi-Fi + P2S gir", 94, 1, COL_MUTED, 19);
     drawBottomHint("veya USB JSON at");
-    bambuState.dirty = false;
     return;
   }
 
@@ -1978,7 +2287,7 @@ void drawPageBambu(bool fullRedraw) {
     tft.setTextColor(COL_MUTED);
     tft.setCursor(16, 86);
     tft.print("Wi-Fi: ");
-    if (WiFi.status() == WL_CONNECTED) {
+    if (gWifiConnected) {
       tft.setTextColor(COL_ONLINE);
       tft.print("Bagli");
     } else {
@@ -1990,7 +2299,6 @@ void drawPageBambu(bool fullRedraw) {
     tft.print(truncateText(cfg.bambuIp, 16));
 
     drawBottomHint("Otomatik dener");
-    bambuState.dirty = false;
     return;
   }
 
@@ -2005,26 +2313,26 @@ void drawPageBambu(bool fullRedraw) {
 
   tft.setTextColor(COL_MUTED);
   tft.setCursor(13, 37);
-  String fname = (bambuState.gcodeState == "IDLE")
-                 ? "Yazici hazir"
-                 : (bambuState.subtaskName.length() > 0 ? bambuState.subtaskName : "Baski");
-  tft.print(truncateText(toAscii(fname), 18));
+  const char* fname = (strcmp(bSnap.gcodeState, "IDLE") == 0)
+                      ? "Yazici hazir"
+                      : (bSnap.subtaskName[0] != '\0' ? bSnap.subtaskName : "Baski");
+  tft.print(truncateText(String(fname), 18));
 
   // 2. Orta kart: Yuzde + Kalan sure + Ilerleme bari (y: 52..98)
   tft.fillRoundRect(6, 52, 116, 46, 5, COL_SURFACE);
   tft.drawRoundRect(6, 52, 116, 46, 5, COL_BORDER);
 
-  if (bambuState.gcodeState == "IDLE") {
+  if (strcmp(bSnap.gcodeState, "IDLE") == 0) {
     drawCenteredText("Baskida Degil", 69, 1, COL_MUTED, 18);
   } else {
     char pctBuf[8];
-    snprintf(pctBuf, sizeof(pctBuf), "%d%%", bambuState.percent);
+    snprintf(pctBuf, sizeof(pctBuf), "%d%%", bSnap.percent);
     tft.setTextSize(2);
     tft.setTextColor(COL_TEXT);
     tft.setCursor(13, 60);
     tft.print(pctBuf);
 
-    String remStr = formatRemainingMin(bambuState.remMin);
+    String remStr = formatRemainingMin(bSnap.remMin);
     tft.setTextSize(1);
     tft.setTextColor(COL_DIM);
     tft.setCursor(70, 58);
@@ -2035,7 +2343,7 @@ void drawPageBambu(bool fullRedraw) {
 
     int barX = 12, barY = 85, barW = 104, barH = 7;
     tft.fillRoundRect(barX, barY, barW, barH, 3, COL_BG);
-    int fillW = (barW * bambuState.percent) / 100;
+    int fillW = (barW * bSnap.percent) / 100;
     if (fillW > 0) {
       if (fillW < 5) fillW = 5;
       tft.fillRoundRect(barX, barY, fillW, barH, 3, stateCol);
@@ -2051,8 +2359,8 @@ void drawPageBambu(bool fullRedraw) {
   tft.print("NOZZLE");
 
   char tempBuf[16];
-  snprintf(tempBuf, sizeof(tempBuf), "%d/%dC", bambuState.nozTemp, bambuState.nozTarget);
-  tft.setTextColor(bambuState.nozTemp > 50 ? COL_FACEIT : COL_TEXT);
+  snprintf(tempBuf, sizeof(tempBuf), "%d/%dC", bSnap.nozTemp, bSnap.nozTarget);
+  tft.setTextColor(bSnap.nozTemp > 50 ? COL_FACEIT : COL_TEXT);
   tft.setCursor(10, 122);
   tft.print(truncateText(String(tempBuf), 9));
 
@@ -2063,17 +2371,16 @@ void drawPageBambu(bool fullRedraw) {
   tft.setCursor(78, 106);
   tft.print("TABLA");
 
-  snprintf(tempBuf, sizeof(tempBuf), "%d/%dC", bambuState.bedTemp, bambuState.bedTarget);
-  tft.setTextColor(bambuState.bedTemp > 45 ? COL_WARN : COL_TEXT);
+  snprintf(tempBuf, sizeof(tempBuf), "%d/%dC", bSnap.bedTemp, bSnap.bedTarget);
+  tft.setTextColor(bSnap.bedTemp > 45 ? COL_WARN : COL_TEXT);
   tft.setCursor(71, 122);
   tft.print(truncateText(String(tempBuf), 9));
 
-  if (needClear || (bambuState.usbMode != lastBambuUsbMode)) {
-    lastBambuUsbMode = bambuState.usbMode;
-    tft.fillRect(0, 144, 128, 16, COL_BG);
-    drawBottomHint(bambuState.usbMode ? "Kaynak: USB Seri" : "Kaynak: LAN MQTT");
+  if (needClear || (bSnap.usbMode != lastBambuUsbMode)) {
+    lastBambuUsbMode = bSnap.usbMode;
+    fastFillRect(0, 144, 128, 16, COL_BG);
+    drawBottomHint(bSnap.usbMode ? "Kaynak: USB Seri" : "Kaynak: LAN MQTT");
   }
-  bambuState.dirty = false;
 }
 
 // ---- SAYFA 5: Spotify / Apple Music Tarzi Canli Now Playing (72x72 Album Kapagi) ----
@@ -2082,24 +2389,56 @@ uint16_t getMusicAccentColor() {
   return (mediaState.source == "spotify") ? COL_SPOTIFY : COL_MUSIC;
 }
 
-void drawMusicTitleLine() {
-  tft.fillRect(4, 101, 120, 11, COL_BG);
-  String cleanTitle = toAscii(mediaState.title);
-  cleanTitle.trim();
-  if (cleanTitle.length() == 0) cleanTitle = "Bilinmeyen Parca";
+// Sifir heap tahsisli, titremesiz (opak arka planli) yatay akan baslik cizimi
+void drawMusicTitleLine(bool clearSides = false) {
+  const char* src = (mediaState.cleanTitle[0] != '\0') ? mediaState.cleanTitle : "Bilinmeyen Parca";
+  int len = (mediaState.cleanTitleLen > 0) ? mediaState.cleanTitleLen : (int)strlen(src);
 
-  if (cleanTitle.length() <= 19) {
-    drawCenteredText(cleanTitle, 103, 1, COL_TEXT, 19);
+  if (clearSides) {
+    fastFillRect(4, 101, 120, 11, COL_BG);
+  }
+
+  tft.setTextSize(1);
+  tft.setTextColor(COL_TEXT, COL_BG);
+  if (len <= 19) {
+    if (!clearSides) fastFillRect(4, 101, 120, 11, COL_BG);
+    int x = (128 - len * 6) / 2;
+    if (x < 4) x = 4;
+    tft.setCursor(x, 103);
+    tft.print(src);
   } else {
-    String loopStr = cleanTitle + "   *   " + cleanTitle;
-    int cycle = cleanTitle.length() + 7;
+    static const char sep[8] = "   *   ";
+    int cycle = len + 7;
     int off = mediaState.scrollOffset % cycle;
-    String slice = loopStr.substring(off, off + 19);
-    tft.setTextSize(1);
-    tft.setTextColor(COL_TEXT);
+    char slice[20];
+    for (int i = 0; i < 19; i++) {
+      int idx = (off + i) % cycle;
+      slice[i] = (idx < len) ? src[idx] : sep[idx - len];
+    }
+    slice[19] = '\0';
     tft.setCursor(7, 103);
     tft.print(slice);
   }
+}
+
+void drawMusicArtistLine() {
+  fastFillRect(4, 114, 120, 11, COL_BG);
+  const char* artist = (mediaState.cleanArtist[0] != '\0') ? mediaState.cleanArtist : "APPLE MUSIC";
+  int len = (int)strlen(artist);
+  char buf[20];
+  if (len <= 19) {
+    strcpy(buf, artist);
+  } else {
+    memcpy(buf, artist, 17);
+    buf[17] = '.'; buf[18] = '.'; buf[19] = '\0';
+    len = 19;
+  }
+  int x = (128 - len * 6) / 2;
+  if (x < 4) x = 4;
+  tft.setTextSize(1);
+  tft.setTextColor(COL_MUTED, COL_BG);
+  tft.setCursor(x, 116);
+  tft.print(buf);
 }
 
 void drawMusicEqualizer() {
@@ -2116,7 +2455,6 @@ void drawMusicEqualizer() {
   int bx0 = 54, byBase = 152;
   tft.fillRect(bx0, 141, 20, 12, COL_BG);
   if (!mediaState.playing) {
-    // Duraklatildi ikonu (||)
     tft.fillRect(60, 143, 2, 8, COL_DIM);
     tft.fillRect(65, 143, 2, 8, COL_DIM);
     return;
@@ -2130,54 +2468,51 @@ void drawMusicEqualizer() {
 
 void drawMusicProgressBlock() {
   uint16_t acc = getMusicAccentColor();
-  // Ilerleme bari alani (y: 129..139) + sol/sag sureler (y: 142..153)
-  tft.fillRect(6, 129, 116, 11, COL_BG);
-  tft.fillRect(6, 142, 42, 11, COL_BG);
-  tft.fillRect(80, 142, 42, 11, COL_BG);
-
   int barX = 10, barY = 132, barW = 108, barH = 4;
+  tft.fillRect(6, 129, 116, 11, COL_BG);
   tft.fillRoundRect(barX, barY, barW, barH, 2, COL_SURFACE);
-  int fillW = 0;
+
   if (mediaState.durSec > 0) {
     int clampedPos = constrain(mediaState.posSec, 0, mediaState.durSec);
-    fillW = (barW * clampedPos) / mediaState.durSec;
+    int fillW = (barW * clampedPos) / mediaState.durSec;
     if (fillW > 0) {
       if (fillW < 3) fillW = 3;
       tft.fillRoundRect(barX, barY, fillW, barH, 2, mediaState.playing ? acc : COL_MUTED);
-      // Apple Music / Spotify tarzinda ufak kaydirici topuz
       tft.fillCircle(barX + fillW, barY + 2, 2, COL_TEXT);
     }
   }
 
   char pBuf[10], dBuf[10];
-  snprintf(pBuf, sizeof(pBuf), "%d:%02d", mediaState.posSec / 60, mediaState.posSec % 60);
-  snprintf(dBuf, sizeof(dBuf), "%d:%02d", mediaState.durSec / 60, mediaState.durSec % 60);
+  snprintf(pBuf, sizeof(pBuf), "%d:%02d  ", mediaState.posSec / 60, mediaState.posSec % 60);
+  snprintf(dBuf, sizeof(dBuf), "  %d:%02d", mediaState.durSec / 60, mediaState.durSec % 60);
 
   tft.setTextSize(1);
-  tft.setTextColor(COL_TEXT);
+  tft.setTextColor(COL_TEXT, COL_BG);
   tft.setCursor(10, 143);
   tft.print(pBuf);
 
-  int dW = strlen(dBuf) * 6;
-  tft.setTextColor(COL_DIM);
+  int dW = (int)strlen(dBuf) * 6;
+  tft.setTextColor(COL_DIM, COL_BG);
   tft.setCursor(118 - dW, 143);
   tft.print(dBuf);
 }
 
-void drawMusicCoverBox() {
+void drawMusicCoverBox(bool borderOnly = false) {
   uint16_t acc = getMusicAccentColor();
   // Dinamik kapak vurgu cercevesi (76x76, icinde 72x72 gercek kapak)
   tft.drawRoundRect(26, 23, ART_SIZE + 4, ART_SIZE + 4, 4, mediaState.playing ? acc : COL_BORDER);
   tft.drawRect(27, 24, ART_SIZE + 2, ART_SIZE + 2, COL_BG);
+  if (borderOnly) return;
 
   if (mediaState.artId > 0 && albumArtId == mediaState.artId && (albumArtReady || albumArtRowsRx > 0)) {
+    // Tek SPI burst'uyla tum 72x72 kapagi ~3 ms'de bas!
     tft.startWrite();
     tft.setAddrWindow(28, 25, ART_SIZE, ART_SIZE);
     tft.writePixels(albumArtBuf, (uint32_t)ART_SIZE * ART_SIZE);
     tft.endWrite();
   } else {
     // Kapak gelene kadar sik plak / nota yer tutucusu
-    tft.fillRect(28, 25, ART_SIZE, ART_SIZE, COL_SURFACE);
+    fastFillRect(28, 25, ART_SIZE, ART_SIZE, COL_SURFACE);
     tft.drawCircle(64, 61, 22, COL_ELEVATED);
     tft.drawCircle(64, 61, 14, COL_BORDER);
     tft.fillCircle(59, 66, 4, acc);
@@ -2192,11 +2527,11 @@ void drawPageMusic(bool fullRedraw) {
   uint16_t dotCol = mediaState.playing ? getMusicAccentColor() : (mediaState.hasTrack ? COL_WARN : COL_DIM);
   const char* topTitle = (mediaState.source == "spotify") ? "SPOTIFY" : "APPLE MUSIC";
 
-  if (fullRedraw || mediaState.dirtyTrack) {
+  if (fullRedraw || mediaState.dirtyLayout) {
     if (fullRedraw) {
-      tft.fillScreen(COL_BG);
+      fastFillScreen(COL_BG);
     } else {
-      tft.fillRect(0, 21, 128, 139, COL_BG);
+      fastFillRect(0, 22, 128, 138, COL_BG);
     }
     drawTopBar(topTitle, 4, dotCol);
 
@@ -2211,37 +2546,48 @@ void drawPageMusic(bool fullRedraw) {
       drawCenteredText("Calan Parca Yok", 84, 1, COL_TEXT, 18);
       drawCenteredText("Apple Music / Spotify", 100, 1, COL_DIM, 20);
       drawBottomHint("BOOT:Gec | 3s:Ayar");
-      mediaState.dirtyTrack = false;
-      mediaState.dirtyTime  = false;
+      mediaState.dirtyLayout = false;
+      mediaState.dirtyMeta   = false;
+      mediaState.dirtyTime   = false;
+      albumArtDirty = false;
       return;
     }
 
-    // 1. Gercek 72x72 Album Kapagi (y: 23..99)
-    drawMusicCoverBox();
-
-    // 2. Sarki Adi (uzunsa yatay akar) + Sanatci (y: 101..126)
-    drawMusicTitleLine();
-    String cleanArtist = toAscii(mediaState.artist);
-    cleanArtist.trim();
-    if (cleanArtist.length() == 0) cleanArtist = topTitle;
-    drawCenteredText(cleanArtist, 116, 1, COL_MUTED, 19);
-
-    // 3. Ilerleme Bari + Sureler + Canli Ekolayzer (y: 129..154)
+    drawMusicCoverBox(false);
+    albumArtDirty = false;
+    drawMusicTitleLine(true);
+    drawMusicArtistLine();
     drawMusicProgressBlock();
     drawMusicEqualizer();
-  } else if (mediaState.dirtyTime && mediaState.hasTrack) {
-    drawMusicProgressBlock();
+  } else if (mediaState.hasTrack) {
+    // Kismi guncelleme: meta degisimi ASLA yuklu 72x72 kapagi silmez!
+    if (mediaState.dirtyMeta) {
+      drawTopBar(topTitle, 4, dotCol);
+      bool hasValidArt = (mediaState.artId > 0 && albumArtId == mediaState.artId && (albumArtReady || albumArtRowsRx > 0));
+      drawMusicCoverBox(hasValidArt && !albumArtDirty);
+      if (!hasValidArt || albumArtDirty) albumArtDirty = false;
+      drawMusicTitleLine(true);
+      drawMusicArtistLine();
+      drawMusicEqualizer();
+    } else if (albumArtDirty) {
+      drawMusicCoverBox(false);
+      albumArtDirty = false;
+    }
+    if (mediaState.dirtyTime) {
+      drawMusicProgressBlock();
+    }
   }
 
-  mediaState.dirtyTrack = false;
-  mediaState.dirtyTime  = false;
+  mediaState.dirtyLayout = false;
+  mediaState.dirtyMeta   = false;
+  mediaState.dirtyTime   = false;
 }
 
 // ---- AP MODU BILGI EKRANI ----
 void drawPageAPMode() {
-  tft.fillScreen(COL_BG);
-  tft.fillRect(0, 0, 128, 22, COL_ACCENT);
-  drawCenteredText("WI-FI AYAR MODU", 7, 1, ST77XX_WHITE, 20);
+  fastFillScreen(COL_BG);
+  fastFillRect(0, 0, 128, 23, COL_ACCENT);
+  drawCenteredText("WI-FI AYAR MODU", 10, 1, ST77XX_WHITE, 20);
 
   tft.fillRoundRect(6, 28, 116, 108, 6, COL_SURFACE);
   tft.drawRoundRect(6, 28, 116, 108, 6, COL_BORDER);
@@ -2276,8 +2622,11 @@ void drawPageAPMode() {
 }
 
 void renderCurrentPage() {
+  unsigned long t0 = millis();
+  gCurrentPage = currentPage;
   if (apMode) {
     drawPageAPMode();
+    lastRenderMs = millis() - t0;
     return;
   }
   switch (currentPage) {
@@ -2286,8 +2635,9 @@ void renderCurrentPage() {
     case 2: drawPageQuestDay(true); break;
     case 3: drawPageBambu(true);    break;
     case 4: drawPageMusic(true);    break;
-    default: currentPage = 0; drawPageIdentity(); break;
+    default: currentPage = 0; gCurrentPage = 0; drawPageIdentity(); break;
   }
+  lastRenderMs = millis() - t0;
 }
 
 // ============================================================================
@@ -2374,17 +2724,12 @@ void stopAPMode() {
   screensaverActive = false;
   lastActivityMs = millis();
 
-  // Ev Wi-Fi tanimliysa STA moduna donup P2S MQTT'yi yeniden baslat
-  if (cfg.wifiSsid.length() > 0) {
-    wifiEverStarted = false;
-    lastWifiAttemptMs = 0;
-    lastMqttTryMs = 0;
-    WiFi.mode(WIFI_STA);
-    Serial.println("AP kapatildi -> STA & P2S yeniden baslatiliyor.");
-  } else {
+  // Yeni Wi-Fi/P2S ayarlarini Core 0 gorevine aktar ve arka plan agini devam ettir
+  syncNetConfigFromCfg();
+  if (cfg.wifiSsid.length() == 0) {
     WiFi.mode(WIFI_OFF);
-    Serial.println("AP kapatildi (Wi-Fi OFF).");
   }
+  gNetPauseReq = false;
   renderCurrentPage();
 }
 
@@ -2392,15 +2737,17 @@ void startAPMode() {
   if (apMode) return;
   apMode = true;
 
-  // RAM rahatlamasi icin TLS/MQTT ve STA baglantisini gecici olarak durdur
-  bambuMqttStop();
-  WiFi.disconnect(true);
-  delay(80);
+  // Core 0 TLS/MQTT gorevinin soketini guvenle kapatmasini bekle (race condition sifir!)
+  gNetPauseReq = true;
+  unsigned long waitStart = millis();
+  while (!gNetPaused && (millis() - waitStart < 2200)) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
 
   WiFi.mode(WIFI_AP);
   WiFi.setTxPower(WIFI_POWER_11dBm); // Wi-Fi pik akimini yariya indirir (brownout/reset onler)
   WiFi.softAP(AP_SSID, AP_PASS);
-  delay(150);
+  delay(120);
 
   if (!webRoutesInit) {
     webRoutesInit = true;
@@ -2458,24 +2805,72 @@ void startAPMode() {
 }
 
 // ============================================================================
-// 11. SETUP VE ANA LOOP (Non-Blocking)
+// 11. SETUP, ANLIK BOOT KONTROLU VE CIFT CEKIRDEKLI ANA LOOP (Core 1 = UI/USB)
 // ============================================================================
+void handleBootShortTap(unsigned long now) {
+  lastActivityMs = now;
+  pendingPageSwitch = -1; // Kullanici manuel tus bastiysa bekleyen oto-gecisi iptal et
+  if (apMode) {
+    stopAPMode();
+  } else if (screensaverActive) {
+    screensaverActive = false;
+    renderCurrentPage();
+  } else {
+    currentPage = (currentPage + 1) % TOTAL_PAGES;
+    renderCurrentPage();
+  }
+}
+
+void processBootButton() {
+  unsigned long now = millis();
+  bool isDown = (digitalRead(BTN_BOOT) == LOW);
+  if (isDown && !btnPressed) {
+    btnPressed = true;
+    longPressHandled = false;
+    btnDownTime = now;
+    lastActivityMs = now;
+    bootIrqCount = 0;
+  } else if (isDown && btnPressed) {
+    if (!longPressHandled && elapsedSince(now, btnDownTime, LONG_PRESS_MS)) {
+      longPressHandled = true;
+      screensaverActive = false;
+      lastActivityMs = now;
+      bootIrqCount = 0;
+      if (apMode) stopAPMode();
+      else        startAPMode();
+    }
+  } else if (!isDown && btnPressed) {
+    bool shortTap = !longPressHandled && elapsedSince(now, btnDownTime, DEBOUNCE_MS);
+    btnPressed = false;
+    bootIrqCount = 0;
+    if (shortTap) {
+      handleBootShortTap(now);
+    }
+  } else if (!isDown && !btnPressed && bootIrqCount > 0) {
+    // SPI cizimi sirasinda hizli basilip birakilan BOOT tiklamasi donanim kesmesinden aninda yakalandi!
+    bootIrqCount = 0;
+    handleBootShortTap(now);
+  }
+}
+
 void setup() {
-  Serial.setRxBufferSize(2048); // 1 KB RotaElo JSON paketlerinde UART RX tasmasi onlenir
+  Serial.setRxBufferSize(8192); // 8 KB UART RX tamponu (sync + 72x72 kapak seritlerinde %0 kayip)
   Serial.begin(115200);
-  delay(150);
+  delay(100);
 
   // Arka isik (BLK pini D21'deyse acar, 3V3'teyse zararsiz)
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
 
-  // Dahili BOOT tusu (GPIO 0)
+  // Dahili BOOT tusu (GPIO 0) + IRAM donanim kesmesi
   pinMode(BTN_BOOT, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(BTN_BOOT), onBootButtonFall, FALLING);
 
-  // NVS ayarlari yukle
+  // Cekirdekler arasi kilit & NVS ayarlari yukle
+  bambuMutex = xSemaphoreCreateMutex();
   loadConfig();
 
-  // Canli durum varsayilanlari (acilis bekleme GIF modunda baslar)
+  // Canli durum varsayilanlari
   questState.online       = false;
   questState.lastRxMs     = 0;
   questState.pomoState    = "idle";
@@ -2490,25 +2885,20 @@ void setup() {
   questState.dirtyPomo    = false;
   questState.dirtyTasks   = false;
 
-  bambuState.connected    = false;
-  bambuState.usbMode      = false;
-  bambuState.hasData      = false;
-  bambuState.lastRxMs     = 0;
-  bambuState.percent      = 0;
-  bambuState.remMin       = 0;
-  bambuState.nozTemp      = 0;
-  bambuState.nozTarget    = 0;
-  bambuState.bedTemp      = 0;
-  bambuState.bedTarget    = 0;
-  bambuState.gcodeState   = "IDLE";
-  bambuState.subtaskName  = "";
-  bambuState.dirty        = false;
+  memset(&bambuState, 0, sizeof(bambuState));
+  strcpy(bambuState.gcodeState, "IDLE");
+  memset(&netCfgSnap, 0, sizeof(netCfgSnap));
+  memset(&core0NetCfg, 0, sizeof(core0NetCfg));
+  syncNetConfigFromCfg();
 
   mediaState.playing      = false;
   mediaState.hasTrack     = false;
   mediaState.source       = "apple";
   mediaState.title        = "";
   mediaState.artist       = "";
+  mediaState.cleanTitle[0]  = '\0';
+  mediaState.cleanArtist[0] = '\0';
+  mediaState.cleanTitleLen  = 0;
   mediaState.posSec       = 0;
   mediaState.durSec       = 0;
   mediaState.artId        = 0;
@@ -2519,8 +2909,10 @@ void setup() {
   mediaState.lastEqMs     = millis();
   mediaState.scrollOffset = 0;
   mediaState.lastScrollMs = millis();
-  mediaState.dirtyTrack   = false;
+  mediaState.dirtyMeta    = false;
+  mediaState.dirtyLayout  = false;
   mediaState.dirtyTime    = false;
+  albumArtResetMask();
 
   // Wi-Fi baslangic durumu (Ev Wi-Fi yoksa kapali kalir)
   if (cfg.wifiSsid.length() > 0) {
@@ -2529,97 +2921,131 @@ void setup() {
     WiFi.mode(WIFI_OFF);
   }
 
-  // Unvision 1.8" ST7735S (Green Tab, BGR) baslat
+  // Unvision 1.8" ST7735S: Green Tab donanim ofseti (_colstart=2, _rowstart=1) + gercek RGB renk sirasi
   lastActivityMs = millis();
   screensaverActive = false;
   tft.initR(TFT_TAB_TYPE);
   tft.setRotation(TFT_ROTATION);
+  {
+    uint8_t madctlRgb = ST77XX_MADCTL_RGB;
+    switch (TFT_ROTATION & 3) {
+      case 0: madctlRgb = ST77XX_MADCTL_MX | ST77XX_MADCTL_MY | ST77XX_MADCTL_RGB; break;
+      case 1: madctlRgb = ST77XX_MADCTL_MY | ST77XX_MADCTL_MV | ST77XX_MADCTL_RGB; break;
+      case 2: madctlRgb = ST77XX_MADCTL_RGB; break;
+      case 3: madctlRgb = ST77XX_MADCTL_MX | ST77XX_MADCTL_MV | ST77XX_MADCTL_RGB; break;
+    }
+    tft.sendCommand(ST77XX_MADCTL, &madctlRgb, 1);
+  }
   renderCurrentPage();
 
-  Serial.print("Dijital Kimlik Karti v1.5 hazir! Reset sebebi=");
-  Serial.println((int)esp_reset_reason());
+  // Wi-Fi STA + Bambu P2S TLS MQTT ag gorevini CORE 0'a ayir (Core 1 UI & BOOT ASLA donmaz!)
+  xTaskCreatePinnedToCore(
+    bambuNetworkTask,
+    "bambu_net",
+    8192,
+    nullptr,
+    1,
+    &bambuTaskHandle,
+    0
+  );
+
+  Serial.printf("{\"ok\":true,\"rx\":\"boot\",\"reset\":%d,\"heap\":%u}\n",
+                (int)esp_reset_reason(), (unsigned)ESP.getFreeHeap());
 }
 
 void loop() {
-  unsigned long now = millis();
+  // 0. En yuksek oncelik: BOOT tusunu dongunun EN BASINDA kontrol et (<15 ms tepki!)
+  processBootButton();
 
-  // 1. USB Serial JSON koprusu (her zaman non-blocking dinler)
+  // 1. USB Serial JSON koprusu (her zaman non-blocking, BOOT gelirse aninda birakir)
   serialBridgeLoop();
+  processBootButton();
 
-  // 2. AP Web Paneli veya STA + Bambu P2S TLS MQTT
+  // 2. AP Web Paneli (Core 0 ag gorevi AP acikken duraklatilir, normalde Core 0 bagimsiz calisir)
   if (apMode) {
     server.handleClient();
-  } else {
-    bambuMqttLoop();
+  }
+
+  // KRITIK: `now` daima serial sonrasinda alinir (unsigned underflow engellenir!)
+  unsigned long now = millis();
+
+  // 2b. Serial'dan gelen bekleyen sayfa gecisini tek seferde guvenle uygula
+  if (!apMode && pendingPageSwitch >= 0) {
+    int target = pendingPageSwitch;
+    pendingPageSwitch = -1;
+    screensaverActive = false;
+    lastActivityMs = now;
+    currentPage = target % TOTAL_PAGES;
+    renderCurrentPage();
+    processBootButton();
+    now = millis();
   }
 
   // 3. RotaElo yerel Pomodoro geri sayimi (kablo koparsa fallback) + Offline zaman asimi
-  if (questState.online && (now - questState.lastRxMs >= QUEST_OFFLINE_MS)) {
+  if (questState.online && elapsedSince(now, questState.lastRxMs, QUEST_OFFLINE_MS)) {
     questState.online = false;
     questState.dirtyHeader = true;
   }
-  bool pcStreamingPomo = questState.online && (now - questState.lastRxMs < 2500);
-  if (!pcStreamingPomo && isPomodoroRunning() && (now - questState.lastTickMs >= 1000)) {
+  bool pcStreamingPomo = questState.online && !elapsedSince(now, questState.lastRxMs, 2500);
+  if (!pcStreamingPomo && isPomodoroRunning() && elapsedSince(now, questState.lastTickMs, 1000)) {
     questState.lastTickMs = now;
     questState.pomoRemSec--;
     if (questState.pomoRemSec <= 0) {
       questState.pomoRemSec = 0;
       questState.pomoState = "idle";
-      lastActivityMs = now; // Bitince 2 dk bekleme sayaci sifirdan baslar
+      lastActivityMs = now;
     }
     questState.dirtyPomo = true;
   }
 
-  // 3b. Apple Music yerel 1 sn sure ilerletme + ekolayzer + baglanti zaman asimi
-  if (mediaState.playing && (now - mediaState.lastRxMs >= QUEST_OFFLINE_MS)) {
+  // 3b. Apple Music / Spotify yerel 1 sn sure ilerletme + ekolayzer + sifir-heap baslik kaydirma
+  if (mediaState.playing && elapsedSince(now, mediaState.lastRxMs, QUEST_OFFLINE_MS)) {
     mediaState.playing = false;
-    mediaState.dirtyTrack = true;
+    mediaState.dirtyMeta = true;
+    mediaState.dirtyTime = true;
   }
-  bool pcStreamingMedia = questState.online && (now - mediaState.lastRxMs < 2500);
-  if (!pcStreamingMedia && mediaState.playing && (now - mediaState.lastTickMs >= 1000)) {
+  bool pcStreamingMedia = questState.online && !elapsedSince(now, mediaState.lastRxMs, 2500);
+  if (!pcStreamingMedia && mediaState.playing && elapsedSince(now, mediaState.lastTickMs, 1000)) {
     mediaState.lastTickMs = now;
     if (mediaState.durSec <= 0 || mediaState.posSec < mediaState.durSec) {
       mediaState.posSec++;
       mediaState.dirtyTime = true;
     }
   }
-  // Sayfa 5'te sarki aktif calarken 2 dk bekleme ekranini ertele, ekolayzer & uzun basligi akici kaydir
+  // Sayfa 5'te aktif kapak seridi inerken EQ/kaydirmayi 250 ms beklet -> SPI %100 kapaga ayrilsin
+  bool artStreamingNow = (lastArtStripMs > 0) && !elapsedSince(now, lastArtStripMs, 250);
   if (!apMode && !screensaverActive && currentPage == 4 && mediaState.playing && mediaState.hasTrack) {
     lastActivityMs = now;
-    if (now - mediaState.lastEqMs >= 260) {
-      mediaState.lastEqMs = now;
-      mediaState.eqFrame = (mediaState.eqFrame + 1) % 8;
-      drawMusicEqualizer();
-    }
-    if (now - mediaState.lastScrollMs >= 320) {
-      mediaState.lastScrollMs = now;
-      String cleanTitle = toAscii(mediaState.title);
-      cleanTitle.trim();
-      if (cleanTitle.length() > 19) {
-        mediaState.scrollOffset = (mediaState.scrollOffset + 1) % (cleanTitle.length() + 7);
-        drawMusicTitleLine();
+    if (!artStreamingNow) {
+      if (elapsedSince(now, mediaState.lastEqMs, 260)) {
+        mediaState.lastEqMs = now;
+        mediaState.eqFrame = (mediaState.eqFrame + 1) % 8;
+        drawMusicEqualizer();
+      }
+      if (mediaState.cleanTitleLen > 19 && elapsedSince(now, mediaState.lastScrollMs, 300)) {
+        mediaState.lastScrollMs = now;
+        mediaState.scrollOffset = (mediaState.scrollOffset + 1) % (mediaState.cleanTitleLen + 7);
+        drawMusicTitleLine(false);
       }
     }
   }
 
   // 4. TAM EKRAN BEKLEME GIF (SCREENSAVER) ONCELIK YONETICISI:
-  //    - Pomodoro aktifse: GIF aninda durur, Sayfa 3 (Pomodoro) acilir, 2 dk sayaci durur!
-  //    - Pomodoro aktif degilse: 2 dk (120 sn) etkilesim olmayinca tam ekran secili GIF oynar!
   if (!apMode) {
     if (isPomodoroActive()) {
       lastActivityMs = now;
       if (screensaverActive) {
         screensaverActive = false;
-        currentPage = 2; // Pomodoro baslayinca dogrudan Sayfa 3'e gec
+        currentPage = 2;
         renderCurrentPage();
       }
     } else {
-      if (!screensaverActive && (now - lastActivityMs >= IDLE_GIF_TIMEOUT_MS)) {
+      if (!screensaverActive && elapsedSince(now, lastActivityMs, IDLE_GIF_TIMEOUT_MS)) {
         screensaverActive = true;
         questState.gifFrame = 0;
         questState.lastGifMs = now;
         drawFullscreenIdleGif(true);
-      } else if (screensaverActive && (now - questState.lastGifMs >= IDLE_GIF_FRAME_MS)) {
+      } else if (screensaverActive && elapsedSince(now, questState.lastGifMs, IDLE_GIF_FRAME_MS)) {
         questState.lastGifMs = now;
 #ifdef HAS_CUSTOM_PROGMEM_GIF
         uint8_t maxF = (cfg.idleGifId == "gengar") ? GENGAR_FRAMES : 12;
@@ -2636,45 +3062,22 @@ void loop() {
   if (!apMode && !screensaverActive) {
     if (currentPage == 2 && (questState.dirtyHeader || questState.dirtyPomo || questState.dirtyTasks)) {
       drawPageQuestDay(false);
-    } else if (currentPage == 3 && bambuState.dirty) {
-      drawPageBambu(false);
-    } else if (currentPage == 4 && (mediaState.dirtyTrack || mediaState.dirtyTime)) {
+    } else if (currentPage == 3) {
+      bool bDirty = false;
+      if (bambuMutex) {
+        xSemaphoreTake(bambuMutex, portMAX_DELAY);
+        bDirty = bambuState.dirty;
+        xSemaphoreGive(bambuMutex);
+      }
+      if (bDirty) drawPageBambu(false);
+    } else if (currentPage == 4 && (mediaState.dirtyLayout || mediaState.dirtyMeta || mediaState.dirtyTime || albumArtDirty)) {
       drawPageMusic(false);
     }
   }
 
-  // 6. BOOT tusu (GPIO 0): kisa bas = uyandir / sayfa degistir, 3 sn bas = AP panel
-  bool isDown = (digitalRead(BTN_BOOT) == LOW);
-  if (isDown && !btnPressed) {
-    btnPressed = true;
-    longPressHandled = false;
-    btnDownTime = now;
-    lastActivityMs = now;
-  } else if (isDown && btnPressed) {
-    if (!longPressHandled && (now - btnDownTime >= LONG_PRESS_MS)) {
-      longPressHandled = true;
-      screensaverActive = false;
-      lastActivityMs = now;
-      if (apMode) stopAPMode();
-      else        startAPMode();
-    }
-  } else if (!isDown && btnPressed) {
-    unsigned long held = now - btnDownTime;
-    btnPressed = false;
-    lastActivityMs = now;
-    if (!longPressHandled && held >= DEBOUNCE_MS) {
-      if (apMode) {
-        stopAPMode();
-      } else if (screensaverActive) {
-        // Screensaver acikken ilk basista normal sayfaya uyan
-        screensaverActive = false;
-        renderCurrentPage();
-      } else {
-        currentPage = (currentPage + 1) % TOTAL_PAGES;
-        renderCurrentPage();
-      }
-    }
+  // 6. Cizim sonrasi BOOT kontrolu + yalnizca bostayken 1 ms FreeRTOS yield
+  processBootButton();
+  if (Serial.available() == 0 && bootIrqCount == 0) {
+    vTaskDelay(1);
   }
-
-  delay(8);
 }
