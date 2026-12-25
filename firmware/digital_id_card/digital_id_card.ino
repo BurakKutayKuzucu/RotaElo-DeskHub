@@ -19,7 +19,8 @@
  *
  * Kontroller (Dahili BOOT Tusu — GPIO 0):
  *   - Kisa bas  : Sayfa degistir (1: Kimlik -> 2: QR -> 3: RotaElo -> 4: Bambu P2S -> 5: Apple Music)
- *   - 3 sn bas  : Wi-Fi AP Yonetim Panelini ac/kapat
+ *   - 3 sn bas  : Sayfa 3 (Pomodoro) acikken 1 saatlik (60:00) yerel odak sayacini baslat/durdur;
+ *                 diger sayfalarda Wi-Fi AP Yonetim Panelini ac/kapat
  *                 (SSID: DigitalID-Burak | Sifre: 12345678 | http://192.168.4.1)
  * ============================================================================
  */
@@ -139,7 +140,8 @@ struct QuestLiveState {
   bool          isBreakPhase; // true ise MOLA, false ise ODAK
   int           pomoRemSec;   // Kalan saniye
   int           pomoTotalSec; // Ilerleme bari icin toplam sure (saniye)
-  String        pomoLabel;    // Orn: "45/15"
+  String        pomoLabel;    // Orn: "45/15" veya "60 DK"
+  bool          localPomo;    // true ise BOOT 3 sn ile baslatilan yerel 1 saatlik sayac aktif
   unsigned long lastTickMs;
   uint8_t       gifFrame;     // Bekleme GIF aktif kare indeksi
   unsigned long lastGifMs;    // Son GIF kare zamani
@@ -1462,59 +1464,76 @@ void handleSerialJsonLine(const char* line) {
       }
     }
 
-    // 1) Eski 'pomo' nesnesi (faz bilgisi WORK/BREAK + geriye donuk uyum)
+    // 1) Eski 'pomo' + 2) Yeni 'pomodoro' nesnelerini once gecici degiskenlerde ayikla
+    //    (Yerel 1 saatlik sayac aktifken PC'den gelen 'idle' paketleri sayaci ezmesin!)
     char pomoBuf[180];
     bool hadLegacyPomo = jsonGetSubObject(line, "pomo", pomoBuf, sizeof(pomoBuf));
-    bool pomoChanged = false;
+    bool hasNewPomo    = false;
+    String inPomoState = questState.pomoState;
+    bool   inBreak     = questState.isBreakPhase;
+    String inPomoLabel = questState.pomoLabel;
+    int    inPomoRem   = questState.pomoRemSec;
 
     if (hadLegacyPomo) {
       String st, lbl;
-      int rem = questState.pomoRemSec;
+      int rem = inPomoRem;
       if (jsonGetString(pomoBuf, "state", st, 12)) {
         st.toUpperCase();
-        bool brk = (st == "BREAK" || st == "MOLA");
-        if (questState.isBreakPhase != brk) { questState.isBreakPhase = brk; pomoChanged = true; }
-        String normState = "idle";
-        if (st == "WORK" || st == "BREAK" || st == "ODAK" || st == "MOLA" || st == "RUNNING") normState = "running";
-        else if (st == "PAUSED" || st == "DURDU") normState = "paused";
-        if (questState.pomoState != normState) { questState.pomoState = normState; pomoChanged = true; }
+        inBreak = (st == "BREAK" || st == "MOLA");
+        inPomoState = "idle";
+        if (st == "WORK" || st == "BREAK" || st == "ODAK" || st == "MOLA" || st == "RUNNING") inPomoState = "running";
+        else if (st == "PAUSED" || st == "DURDU") inPomoState = "paused";
       }
       if (jsonGetString(pomoBuf, "label", lbl, 16)) {
-        if (questState.pomoLabel != lbl) { questState.pomoLabel = lbl; pomoChanged = true; }
+        inPomoLabel = lbl;
       }
       if (jsonGetInt(pomoBuf, "rem", rem)) {
         if (rem < 0) rem = 0;
-        if (questState.pomoRemSec != rem) { questState.pomoRemSec = rem; pomoChanged = true; }
+        inPomoRem = rem;
       }
     }
 
     // 2) Yeni 'pomodoro' nesnesi (oncelikli): {"state":"running"|"paused"|"idle","remaining_sec":2540,"label":"45/15"}
     if (jsonGetSubObject(line, "pomodoro", pomoBuf, sizeof(pomoBuf))) {
+      hasNewPomo = true;
       String st, lbl;
-      int rem = questState.pomoRemSec;
+      int rem = inPomoRem;
       if (jsonGetString(pomoBuf, "state", st, 16)) {
         st.toLowerCase();
-        if (st == "work" || st == "odak") { st = "running"; questState.isBreakPhase = false; }
-        else if (st == "break" || st == "mola") { st = "running"; questState.isBreakPhase = true; }
+        if (st == "work" || st == "odak") { st = "running"; inBreak = false; }
+        else if (st == "break" || st == "mola") { st = "running"; inBreak = true; }
         else if (st == "durdu") { st = "paused"; }
         else if (st != "running" && st != "paused") { st = "idle"; }
-        if (questState.pomoState != st) { questState.pomoState = st; pomoChanged = true; }
+        inPomoState = st;
       }
       if (jsonGetString(pomoBuf, "label", lbl, 16)) {
-        if (questState.pomoLabel != lbl) { questState.pomoLabel = lbl; pomoChanged = true; }
+        inPomoLabel = lbl;
       }
       if (jsonGetInt(pomoBuf, "remaining_sec", rem) || jsonGetInt(pomoBuf, "rem", rem)) {
         if (rem < 0) rem = 0;
-        if (questState.pomoRemSec != rem) { questState.pomoRemSec = rem; pomoChanged = true; }
+        inPomoRem = rem;
       }
     }
 
-    if (pomoChanged || hadLegacyPomo) {
-      int tot = computePomoTotalSec(questState.isBreakPhase ? "BREAK" : "WORK",
-                                    questState.pomoLabel, questState.pomoRemSec);
-      if (questState.pomoTotalSec != tot) { questState.pomoTotalSec = tot; pomoChanged = true; }
-      questState.lastTickMs = millis();
-      if (pomoChanged) questState.dirtyPomo = true;
+    if (hadLegacyPomo || hasNewPomo) {
+      bool pcPomoActive = ((inPomoState == "running" || inPomoState == "paused") && inPomoRem > 0);
+      // Yerel 1 saatlik sayac calisiyorsa: PC bosta ('idle') iken sayaci ezme;
+      // PC'de gercek bir Pomodoro baslatilirsa kontrolu PC'ye devret.
+      if (!questState.localPomo || pcPomoActive) {
+        if (pcPomoActive && questState.localPomo) {
+          questState.localPomo = false;
+        }
+        bool pomoChanged = false;
+        if (questState.isBreakPhase != inBreak) { questState.isBreakPhase = inBreak; pomoChanged = true; }
+        if (questState.pomoState != inPomoState) { questState.pomoState = inPomoState; pomoChanged = true; }
+        if (questState.pomoLabel != inPomoLabel) { questState.pomoLabel = inPomoLabel; pomoChanged = true; }
+        if (questState.pomoRemSec != inPomoRem) { questState.pomoRemSec = inPomoRem; pomoChanged = true; }
+        int tot = computePomoTotalSec(questState.isBreakPhase ? "BREAK" : "WORK",
+                                      questState.pomoLabel, questState.pomoRemSec);
+        if (questState.pomoTotalSec != tot) { questState.pomoTotalSec = tot; pomoChanged = true; }
+        questState.lastTickMs = millis();
+        if (pomoChanged) questState.dirtyPomo = true;
+      }
     }
 
     // 3) Yeni 'idle_gif' nesnesi: {"id":"cyber_cat"} (veya duz string "cyber_cat")
@@ -2833,11 +2852,38 @@ void processBootButton() {
   } else if (isDown && btnPressed) {
     if (!longPressHandled && elapsedSince(now, btnDownTime, LONG_PRESS_MS)) {
       longPressHandled = true;
-      screensaverActive = false;
       lastActivityMs = now;
       bootIrqCount = 0;
-      if (apMode) stopAPMode();
-      else        startAPMode();
+      if (apMode) {
+        screensaverActive = false;
+        stopAPMode();
+      } else if (!screensaverActive && currentPage == 2) {
+        // Sayfa 3 (Pomodoro ekrani): 3 sn BOOT -> 1 saatlik (60:00) yerel sayac baslat / iptal et
+        if (questState.localPomo && isPomodoroActive()) {
+          questState.localPomo    = false;
+          questState.pomoState    = "idle";
+          questState.isBreakPhase = false;
+          questState.pomoRemSec   = 0;
+          questState.pomoTotalSec = 2700;
+          questState.pomoLabel    = "45/15";
+          questState.dirtyPomo    = true;
+          Serial.println("{\"ok\":true,\"event\":\"local_pomo\",\"state\":\"idle\",\"remaining_sec\":0}");
+        } else {
+          questState.localPomo    = true;
+          questState.pomoState    = "running";
+          questState.isBreakPhase = false;
+          questState.pomoRemSec   = 3600;
+          questState.pomoTotalSec = 3600;
+          questState.pomoLabel    = "60 DK";
+          questState.lastTickMs   = now;
+          questState.dirtyPomo    = true;
+          Serial.println("{\"ok\":true,\"event\":\"local_pomo\",\"state\":\"running\",\"remaining_sec\":3600}");
+        }
+        drawPageQuestDay(false);
+      } else {
+        screensaverActive = false;
+        startAPMode();
+      }
     }
   } else if (!isDown && btnPressed) {
     bool shortTap = !longPressHandled && elapsedSince(now, btnDownTime, DEBOUNCE_MS);
@@ -2878,6 +2924,7 @@ void setup() {
   questState.pomoRemSec   = 0;
   questState.pomoTotalSec = 2700;
   questState.pomoLabel    = "45/15";
+  questState.localPomo    = false;
   questState.lastTickMs   = millis();
   questState.gifFrame     = 0;
   questState.lastGifMs    = millis();
@@ -2987,12 +3034,13 @@ void loop() {
     questState.dirtyHeader = true;
   }
   bool pcStreamingPomo = questState.online && !elapsedSince(now, questState.lastRxMs, 2500);
-  if (!pcStreamingPomo && isPomodoroRunning() && elapsedSince(now, questState.lastTickMs, 1000)) {
+  if ((!pcStreamingPomo || questState.localPomo) && isPomodoroRunning() && elapsedSince(now, questState.lastTickMs, 1000)) {
     questState.lastTickMs = now;
     questState.pomoRemSec--;
     if (questState.pomoRemSec <= 0) {
       questState.pomoRemSec = 0;
-      questState.pomoState = "idle";
+      questState.pomoState  = "idle";
+      questState.localPomo  = false;
       lastActivityMs = now;
     }
     questState.dirtyPomo = true;
