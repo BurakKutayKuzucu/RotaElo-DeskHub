@@ -140,8 +140,14 @@ struct QuestLiveState {
   bool          isBreakPhase; // true ise MOLA, false ise ODAK
   int           pomoRemSec;   // Kalan saniye
   int           pomoTotalSec; // Ilerleme bari icin toplam sure (saniye)
-  String        pomoLabel;    // Orn: "45/15" veya "60 DK"
+  String        pomoLabel;    // Orn: "45/15" veya "DeskHub 60dk"
   bool          localPomo;    // true ise BOOT 3 sn ile baslatilan yerel 1 saatlik sayac aktif
+  char          localPomoSid[24]; // PC ile idempotent eslestirme icin benzersiz seans ID
+  uint16_t      bootNonce;    // Reboot sonrasi SID cakismasini onler
+  uint16_t      localPomoSeq; // Her yerel Pomodoro baslatmada artar
+  char          pendingDoneSid[24]; // PC bagli degilken biten yerel seans ID'si
+  int           pendingDoneMin;     // Biten yerel seans suresi (dk)
+  uint8_t       pendingDoneRetries; // PC sync gelince tekrar bildirme sayaci
   unsigned long lastTickMs;
   uint8_t       gifFrame;     // Bekleme GIF aktif kare indeksi
   unsigned long lastGifMs;    // Son GIF kare zamani
@@ -149,6 +155,17 @@ struct QuestLiveState {
   bool          dirtyPomo;
   bool          dirtyTasks;
 };
+
+static void emitLocalPomoEvent(const char* state, int remSec, int totalSec, const char* label, const char* sid) {
+  Serial.printf(
+    "{\"ok\":true,\"event\":\"local_pomo\",\"state\":\"%s\",\"remaining_sec\":%d,\"total_sec\":%d,\"duration_min\":%d,\"label\":\"%s\",\"sid\":\"%s\"}\n",
+    state,
+    remSec,
+    totalSec,
+    (totalSec > 0 ? (totalSec + 30) / 60 : 60),
+    (label && label[0] != '\0') ? label : "DeskHub 60dk",
+    (sid && sid[0] != '\0') ? sid : "");
+}
 
 // Cekirdekler arasi (Core 0 MQTT <-> Core 1 UI) sifir-String guvenli veri yapisi
 struct BambuLiveState {
@@ -730,6 +747,8 @@ static int computePomoTotalSec(const String& state, const String& label, int rem
     int b = label.substring(slash + 1).toInt();
     if (w > 0 && w <= 180) workMin = w;
     if (b > 0 && b <= 90)  breakMin = b;
+  } else if (label.indexOf("60") >= 0) {
+    workMin = 60;
   }
   int total = (state == "BREAK" || state == "MOLA") ? (breakMin * 60) : (workMin * 60);
   if (remSec > total) total = remSec;
@@ -1517,9 +1536,13 @@ void handleSerialJsonLine(const char* line) {
 
     if (hadLegacyPomo || hasNewPomo) {
       bool pcPomoActive = ((inPomoState == "running" || inPomoState == "paused") && inPomoRem > 0);
-      // Yerel 1 saatlik sayac calisiyorsa: PC bosta ('idle') iken sayaci ezme;
-      // PC'de gercek bir Pomodoro baslatilirsa kontrolu PC'ye devret.
-      if (!questState.localPomo || pcPomoActive) {
+      // Yerel 1 saatlik sayac calisiyorsa: PC bosta ('idle') iken sayaci ezme ve
+      // PC'ye canli kalan sureyi bildir ki RotaElo hemen yakalasin;
+      // PC gercekten sayaci devralip 'running' gondermeye baslayinca kontrolu PC'ye birak.
+      if (questState.localPomo && !pcPomoActive) {
+        emitLocalPomoEvent("running", questState.pomoRemSec, questState.pomoTotalSec,
+                           questState.pomoLabel.c_str(), questState.localPomoSid);
+      } else {
         if (pcPomoActive && questState.localPomo) {
           questState.localPomo = false;
         }
@@ -1533,6 +1556,12 @@ void handleSerialJsonLine(const char* line) {
         if (questState.pomoTotalSec != tot) { questState.pomoTotalSec = tot; pomoChanged = true; }
         questState.lastTickMs = millis();
         if (pomoChanged) questState.dirtyPomo = true;
+      }
+
+      // PC yokken tamamlanmis bir DeskHub Pomodoro varsa sync paketinde PC'ye tekrar bildir (PC idempotent isler)
+      if (questState.pendingDoneRetries > 0 && questState.pendingDoneSid[0] != '\0') {
+        emitLocalPomoEvent("completed", 0, questState.pendingDoneMin * 60, "DeskHub 60dk", questState.pendingDoneSid);
+        questState.pendingDoneRetries--;
       }
     }
 
@@ -2858,8 +2887,8 @@ void processBootButton() {
         screensaverActive = false;
         stopAPMode();
       } else if (!screensaverActive && currentPage == 2) {
-        // Sayfa 3 (Pomodoro ekrani): 3 sn BOOT -> 1 saatlik (60:00) yerel sayac baslat / iptal et
-        if (questState.localPomo && isPomodoroActive()) {
+        // Sayfa 3 (Pomodoro ekrani): 3 sn BOOT -> 1 saatlik (60:00) sayac baslat / aktif sayaci durdur + PC'ye bildir
+        if (isPomodoroActive()) {
           questState.localPomo    = false;
           questState.pomoState    = "idle";
           questState.isBreakPhase = false;
@@ -2867,17 +2896,20 @@ void processBootButton() {
           questState.pomoTotalSec = 2700;
           questState.pomoLabel    = "45/15";
           questState.dirtyPomo    = true;
-          Serial.println("{\"ok\":true,\"event\":\"local_pomo\",\"state\":\"idle\",\"remaining_sec\":0}");
+          emitLocalPomoEvent("idle", 0, 0, "DeskHub 60dk", questState.localPomoSid);
         } else {
+          questState.localPomoSeq++;
+          snprintf(questState.localPomoSid, sizeof(questState.localPomoSid), "%04x-%u",
+                   (unsigned)questState.bootNonce, (unsigned)questState.localPomoSeq);
           questState.localPomo    = true;
           questState.pomoState    = "running";
           questState.isBreakPhase = false;
           questState.pomoRemSec   = 3600;
           questState.pomoTotalSec = 3600;
-          questState.pomoLabel    = "60 DK";
+          questState.pomoLabel    = "DeskHub 60dk";
           questState.lastTickMs   = now;
           questState.dirtyPomo    = true;
-          Serial.println("{\"ok\":true,\"event\":\"local_pomo\",\"state\":\"running\",\"remaining_sec\":3600}");
+          emitLocalPomoEvent("running", 3600, 3600, "DeskHub 60dk", questState.localPomoSid);
         }
         drawPageQuestDay(false);
       } else {
@@ -2924,8 +2956,14 @@ void setup() {
   questState.pomoRemSec   = 0;
   questState.pomoTotalSec = 2700;
   questState.pomoLabel    = "45/15";
-  questState.localPomo    = false;
-  questState.lastTickMs   = millis();
+  questState.localPomo          = false;
+  questState.localPomoSid[0]    = '\0';
+  questState.bootNonce          = (uint16_t)(esp_random() & 0xFFFF);
+  questState.localPomoSeq       = 0;
+  questState.pendingDoneSid[0]  = '\0';
+  questState.pendingDoneMin     = 0;
+  questState.pendingDoneRetries = 0;
+  questState.lastTickMs         = millis();
   questState.gifFrame     = 0;
   questState.lastGifMs    = millis();
   questState.dirtyHeader  = false;
@@ -3038,10 +3076,19 @@ void loop() {
     questState.lastTickMs = now;
     questState.pomoRemSec--;
     if (questState.pomoRemSec <= 0) {
+      bool wasLocalFocus = questState.localPomo && !questState.isBreakPhase;
+      int finishedTotalSec = questState.pomoTotalSec > 0 ? questState.pomoTotalSec : 3600;
       questState.pomoRemSec = 0;
       questState.pomoState  = "idle";
       questState.localPomo  = false;
       lastActivityMs = now;
+      if (wasLocalFocus) {
+        strncpy(questState.pendingDoneSid, questState.localPomoSid, sizeof(questState.pendingDoneSid) - 1);
+        questState.pendingDoneSid[sizeof(questState.pendingDoneSid) - 1] = '\0';
+        questState.pendingDoneMin = (finishedTotalSec + 30) / 60;
+        questState.pendingDoneRetries = 4;
+        emitLocalPomoEvent("completed", 0, finishedTotalSec, "DeskHub 60dk", questState.localPomoSid);
+      }
     }
     questState.dirtyPomo = true;
   }
